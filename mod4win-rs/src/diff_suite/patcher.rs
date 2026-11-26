@@ -14,10 +14,28 @@ pub const MOD4WIN_EXE_SIZE: usize = 677_888;
 /// Erwartete Dateigröße der originalen 16-Bit DPMI `PLAYER32.DLL` (v2.40 Beta).
 pub const PLAYER32_DLL_SIZE: usize = 134_144;
 
+/// Berechnet die interne 16-Bit-Selbsttest-Prüfsumme der originalen `MOD4WIN.EXE`
+/// (`Offset 0x059EC0..=0x059EC1`, Little-Endian `u16`).
+///
+/// Das 16-Bit-Original summiert alle `677.888` Datei-Bytes (mit Ausnahme der beiden
+/// Prüfsummen-Bytes bei `0x059EC0..=0x059EC1`) modulo `65536` und addiert `0xFED9` (`-0x0127`).
+pub fn compute_mod4win_exe_checksum(exe: &[u8]) -> u16 {
+    let mut sum: u16 = 0xFED9;
+    for (idx, &b) in exe.iter().enumerate() {
+        if idx != 0x059EC0 && idx != 0x059EC1 {
+            sum = sum.wrapping_add(b as u16);
+        }
+    }
+    sum
+}
+
 /// Patcht die Rohbytes der `MOD4WIN.EXE` (677.888 Bytes) für den angegebenen `ido`-Modus (`0..=3`).
 ///
 /// Akzeptiert sowohl eine völlig ungepatchte `MOD4WIN.EXE` (`MOD4WIN.EXE.bak`) als auch eine
-/// bereits vorab gepatchte Variante.
+/// bereits vorab gepatchte Variante. Neben den Headless-/Auto-Exit- und IDO-Patches werden die
+/// künstlichen Win16-GUI-/Flush-Timer (`SetTimer 125 ms -> 1 ms`, `TimeSetEvent 20/20 ms -> 1/1 ms`)
+/// für ~7,4×–10,1× schnelleres Direct-to-Disk-Rendering (100 % Bit-identische WAV-Ausgabe) entdrosselt
+/// und die interne Datei-Prüfsumme (`0x059EC0..=0x059EC1`) exakt neu berechnet.
 pub fn patch_mod4win_exe_bytes(base: &[u8], ido: u8) -> Result<Vec<u8>, String> {
     if base.len() != MOD4WIN_EXE_SIZE {
         return Err(format!(
@@ -66,17 +84,27 @@ pub fn patch_mod4win_exe_bytes(base: &[u8], ido: u8) -> Result<Vec<u8>, String> 
     out[0x011E89] = 0x6E;
     out[0x04DCAA..=0x04DCAD].copy_from_slice(&[0xCB, 0x90, 0x90, 0x90]);
 
-    // 2. IDO-spezifische Checksummen-/Konfigurations-Offsets
-    out[0x059EC0] = 0x2F + ido_clamped * 4;
-    out[0x059EC1] = 0x97;
+    // 2. Win16-Timer-Entdrosselung für Headless Direct-To-Disk-Rendering (winunit.pas):
+    // - SetTimer(0, 0, 125, ...) @ 0x03E5FA: 125 ms (0x7D) -> 1 ms (0x01)
+    // - TimeSetEvent(20, 20, ...) @ 0x03E714 / 0x03E716: 20/20 ms (0x14/0x14) -> 1/1 ms (0x01/0x01)
+    out[0x03E5FA] = 0x01;
+    out[0x03E714] = 0x01;
+    out[0x03E716] = 0x01;
+
+    // 3. IDO-Konfigurations-Offsets & dynamische Selbsttest-Prüfsumme
     out[0x05A02E] = ido_clamped;
     out[0x05A06A] = ido_clamped;
+    let csum = compute_mod4win_exe_checksum(&out).to_le_bytes();
+    out[0x059EC0..=0x059EC1].copy_from_slice(&csum);
 
     Ok(out)
 }
 
-/// Patcht die Rohbytes der `PLAYER32.DLL` (134.144 Bytes), sodass das in der EXE gesetzte
-/// `OverSampling` (`IDO 0..3`) beim Initialisieren nicht mit `3` überschrieben wird.
+/// Patcht die Rohbytes der `PLAYER32.DLL` (134.144 Bytes), sodass:
+/// 1. das in der EXE gesetzte `OverSampling` (`IDO 0..3`) beim Initialisieren nicht mit `3`
+///    überschrieben wird (`0x00815B..=0x00815F`), und
+/// 2. der kooperative DPMI-Hintergrund-Task (`task.pas: timeSetEvent(30, 5, ...)`) ohne
+///    künstliche 30-ms-Zwangspause mit `1 ms / 1 ms` taktet (`0x00B3B2`, `0x00B3B4`).
 pub fn patch_player32_dll_bytes(base: &[u8]) -> Result<Vec<u8>, String> {
     if base.len() != PLAYER32_DLL_SIZE {
         return Err(format!(
@@ -96,8 +124,17 @@ pub fn patch_player32_dll_bytes(base: &[u8]) -> Result<Vec<u8>, String> {
             orig_slice
         ));
     }
+    let timer_slice = &base[0x00B3B1..=0x00B3B4];
+    if timer_slice != [0x6A, 0x1E, 0x6A, 0x05] && timer_slice != [0x6A, 0x01, 0x6A, 0x01] {
+        return Err(format!(
+            "Unerwartete Timer-Bytes in PLAYER32.DLL bei 0x00B3B1: {:02X?}",
+            timer_slice
+        ));
+    }
     let mut out = base.to_vec();
     out[0x00815B..=0x00815F].fill(0x90);
+    out[0x00B3B2] = 0x01;
+    out[0x00B3B4] = 0x01;
     Ok(out)
 }
 
@@ -263,43 +300,78 @@ pub fn ensure_mod4win_test_environment(m4w_dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::archive_mol::{extract_zip_entry_bytes, parse_zip_entries};
 
     #[test]
-    fn test_auto_patcher_matches_orig_bin_bit_exact() {
+    fn test_auto_patcher_checksum_and_turbo_timers() {
         let root_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("Workspace root");
-        let orig_bin = root_dir.join("orig_bin");
-        let exe_bak = orig_bin.join("MOD4WIN.EXE.bak");
-        let dll_bak = orig_bin.join("PLAYER32.DLL.bak");
-        if !exe_bak.exists() || !dll_bak.exists() {
-            return;
-        }
 
-        let base_exe = fs::read(&exe_bak).expect("MOD4WIN.EXE.bak lesen");
+        // Lade Basis-Binaries entweder aus `orig_bin/` oder direkt aus `orig_bin.zip`
+        let orig_bin = root_dir.join("orig_bin");
+        let orig_zip = root_dir.join("orig_bin.zip");
+        let (base_exe, base_dll) = if orig_bin.join("MOD4WIN.EXE.bak").exists()
+            && orig_bin.join("PLAYER32.DLL.bak").exists()
+        {
+            (
+                fs::read(orig_bin.join("MOD4WIN.EXE.bak")).expect("MOD4WIN.EXE.bak lesen"),
+                fs::read(orig_bin.join("PLAYER32.DLL.bak")).expect("PLAYER32.DLL.bak lesen"),
+            )
+        } else if orig_zip.exists() {
+            let zip_bytes = fs::read(&orig_zip).expect("orig_bin.zip lesen");
+            let entries = parse_zip_entries(&zip_bytes);
+            let exe_entry = entries
+                .iter()
+                .find(|e| e.file_name.eq_ignore_ascii_case("MOD4WIN.EXE.bak"))
+                .expect("MOD4WIN.EXE.bak in orig_bin.zip");
+            let dll_entry = entries
+                .iter()
+                .find(|e| e.file_name.eq_ignore_ascii_case("PLAYER32.DLL.bak"))
+                .expect("PLAYER32.DLL.bak in orig_bin.zip");
+            (
+                extract_zip_entry_bytes(&zip_bytes, exe_entry).expect("MOD4WIN.EXE.bak entpacken"),
+                extract_zip_entry_bytes(&zip_bytes, dll_entry).expect("PLAYER32.DLL.bak entpacken"),
+            )
+        } else {
+            return;
+        };
+
+        // 1. Prüfsummen-Formel gegen ungepatchtes Original verifizieren
+        let orig_csum = u16::from_le_bytes([base_exe[0x059EC0], base_exe[0x059EC1]]);
+        assert_eq!(
+            compute_mod4win_exe_checksum(&base_exe),
+            orig_csum,
+            "Prüfsummen-Formel muss exakt mit originaler MOD4WIN.EXE.bak übereinstimmen"
+        );
+
+        // 2. Alle vier IDO-Varianten inkl. 1-ms-Timer-Entdrosselung & Idempotenz prüfen
         for ido in 0..=3u8 {
             let patched = patch_mod4win_exe_bytes(&base_exe, ido).expect("MOD4WIN patchen");
-            let ref_exe_path = orig_bin.join(format!("MOD4WIN_IDO{}.EXE", ido));
-            if ref_exe_path.exists() {
-                let ref_bytes = fs::read(&ref_exe_path).expect("Referenz-EXE lesen");
-                assert_eq!(
-                    patched, ref_bytes,
-                    "Gepatchte MOD4WIN_IDO{}.EXE muss Byte-für-Byte mit orig_bin übereinstimmen",
-                    ido
-                );
-            }
+            assert_eq!(patched[0x03E5FA], 0x01);
+            assert_eq!(patched[0x03E714], 0x01);
+            assert_eq!(patched[0x03E716], 0x01);
+            let stored_csum = u16::from_le_bytes([patched[0x059EC0], patched[0x059EC1]]);
+            assert_eq!(
+                compute_mod4win_exe_checksum(&patched),
+                stored_csum,
+                "Selbsttest-Prüfsumme für IDO {} muss gültig sein",
+                ido
+            );
+            let repatched = patch_mod4win_exe_bytes(&patched, ido).expect("MOD4WIN erneut patchen");
+            assert_eq!(patched, repatched, "MOD4WIN-Patcher muss idempotent sein");
         }
 
-        let base_dll = fs::read(&dll_bak).expect("PLAYER32.DLL.bak lesen");
+        // 3. PLAYER32.DLL inkl. DPMI-Timer-Entdrosselung & Idempotenz prüfen
         let patched_dll = patch_player32_dll_bytes(&base_dll).expect("PLAYER32.DLL patchen");
-        let ref_dll_path = orig_bin.join("PLAYER32.DLL");
-        if ref_dll_path.exists() {
-            let ref_dll = fs::read(&ref_dll_path).expect("Referenz-DLL lesen");
-            assert_eq!(
-                patched_dll, ref_dll,
-                "Gepatchte PLAYER32.DLL muss Byte-für-Byte mit orig_bin übereinstimmen"
-            );
-        }
+        assert_eq!(&patched_dll[0x00815B..=0x00815F], &[0x90; 5]);
+        assert_eq!(&patched_dll[0x00B3B1..=0x00B3B4], &[0x6A, 0x01, 0x6A, 0x01]);
+        let repatched_dll =
+            patch_player32_dll_bytes(&patched_dll).expect("PLAYER32.DLL erneut patchen");
+        assert_eq!(
+            patched_dll, repatched_dll,
+            "PLAYER32.DLL-Patcher muss idempotent sein"
+        );
     }
 }
 

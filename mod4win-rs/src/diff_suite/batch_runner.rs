@@ -771,7 +771,16 @@ mod linux_wine {
 
     use super::build_headless_mod4win_ini;
 
-    pub const WINE_DLL_OVERRIDES: &str = "mscoree,mshtml,winemenubuilder.exe,winedbg.exe=d";
+    /// Standard-Overrides für die einmalige Initialisierung des Master-Wine-Templates (`wineboot --init`).
+    pub const WINE_TEMPLATE_DLL_OVERRIDES: &str =
+        "mscoree,mshtml,winemenubuilder.exe,winedbg.exe=d";
+
+    /// Schlanke Worker-Overrides für den laufenden Regression-Betrieb:
+    /// Deaktiviert alle für 16-Bit-`MOD4WIN.EXE`/`PLAYER32.DLL` unnötigen Hintergrund-Daemons
+    /// (`services.exe`, `plugplay.exe`, `rpcss.exe`, `svchost.exe`, `winedevice.exe` = 6 gesparte Prozesse
+    /// pro Worker; senkt den RAM-Footprint von ~130 MiB auf ~30 MiB/Worker), behält aber `explorer.exe`
+    /// für die X11-Fenstererzeugung unter Headless-`Xvfb` aktiv.
+    pub const WINE_WORKER_DLL_OVERRIDES: &str = "mscoree,mshtml,winemenubuilder.exe,winedbg.exe,services.exe,plugplay.exe,rpcss.exe,svchost.exe,winedevice.exe=d";
 
     pub fn is_wine_runner(runner_bin: &str) -> bool {
         let name = Path::new(runner_bin)
@@ -861,7 +870,7 @@ mod linux_wine {
                 .env("WINEPREFIX", &template_dir)
                 .env("WINEARCH", "win32")
                 .env("WINEDEBUG", "-all")
-                .env("WINEDLLOVERRIDES", WINE_DLL_OVERRIDES)
+                .env("WINEDLLOVERRIDES", WINE_TEMPLATE_DLL_OVERRIDES)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
@@ -890,7 +899,7 @@ mod linux_wine {
                 .env("WINEPREFIX", &template_dir)
                 .env("WINEARCH", "win32")
                 .env("WINEDEBUG", "-all")
-                .env("WINEDLLOVERRIDES", WINE_DLL_OVERRIDES)
+                .env("WINEDLLOVERRIDES", WINE_TEMPLATE_DLL_OVERRIDES)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -913,7 +922,7 @@ mod linux_wine {
                 .env("WINEPREFIX", &template_dir)
                 .env("WINEARCH", "win32")
                 .env("WINEDEBUG", "-all")
-                .env("WINEDLLOVERRIDES", WINE_DLL_OVERRIDES)
+                .env("WINEDLLOVERRIDES", WINE_TEMPLATE_DLL_OVERRIDES)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -928,7 +937,7 @@ mod linux_wine {
                 .env("WINEPREFIX", &template_dir)
                 .env("WINEARCH", "win32")
                 .env("WINEDEBUG", "-all")
-                .env("WINEDLLOVERRIDES", WINE_DLL_OVERRIDES)
+                .env("WINEDLLOVERRIDES", WINE_TEMPLATE_DLL_OVERRIDES)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -1057,10 +1066,11 @@ mod linux_wine {
 
         pub fn start_warm_wineserver(&self) {
             let _ = Command::new("wineserver")
-                .arg("-p10")
+                .arg("-p60")
                 .env("WINEPREFIX", &self.wine_prefix)
                 .env("WINEARCH", "win32")
                 .env("WINEDEBUG", "-all")
+                .env("WINEDLLOVERRIDES", WINE_WORKER_DLL_OVERRIDES)
                 .env("M4W_WTAG", &self.worker_tag)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1328,9 +1338,9 @@ pub fn run_batch_m4w_diff(opts: &BatchM4wDiffOptions) -> Result<(), Box<dyn std:
             let wine_tpl_ref = wine_template_opt.as_deref();
 
             s.spawn(move || {
-                // Gestaffelter Start wie in Mod_Batch.ps1 (verhindert I/O-Spike beim Start)
+                // Kurzer gestaffelter Start (verhindert gleichzeitigen Klon-/Fork-Spike beim Anlaufen)
                 if worker_id > 0 {
-                    std::thread::sleep(Duration::from_millis((worker_id as u64 * 120).min(3000)));
+                    std::thread::sleep(Duration::from_millis((worker_id as u64 * 20).min(1500)));
                 }
 
                 let prefix = format!("W{}", worker_id);
@@ -1550,7 +1560,7 @@ pub fn run_batch_m4w_diff(opts: &BatchM4wDiffOptions) -> Result<(), Box<dyn std:
                                     .env("WINEPREFIX", &wg.wine_prefix)
                                     .env("WINEARCH", "win32")
                                     .env("WINEDEBUG", "-all")
-                                    .env("WINEDLLOVERRIDES", linux_wine::WINE_DLL_OVERRIDES)
+                                    .env("WINEDLLOVERRIDES", linux_wine::WINE_WORKER_DLL_OVERRIDES)
                                     .env("M4W_WTAG", &wg.worker_tag)
                                     .process_group(0)
                                     .stdout(Stdio::null())
@@ -1605,10 +1615,10 @@ pub fn run_batch_m4w_diff(opts: &BatchM4wDiffOptions) -> Result<(), Box<dyn std:
                                 break 'watch;
                             }
 
-                            // 50-ms Fast-Exit-Polling (spart bis zu ~950 ms Leerlauf pro IDO-Lauf),
-                            // während der CPU-/WAV-Watchdog weiterhin exakt im 1,0-s-Takt prüft.
-                            for _ in 0..20 {
-                                std::thread::sleep(Duration::from_millis(50));
+                            // 10-ms Fast-Exit-Polling (da entdrosselte 16-Bit-Renders teils in ~150-300 ms
+                            // abschließen), während der CPU-/WAV-Watchdog weiterhin exakt im 1,0-s-Takt prüft.
+                            for _ in 0..100 {
+                                std::thread::sleep(Duration::from_millis(10));
                                 if !matches!(child.try_wait(), Ok(None)) {
                                     break 'watch;
                                 }

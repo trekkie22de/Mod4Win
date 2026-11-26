@@ -4,13 +4,14 @@
 .SYNOPSIS
     Provisioniert oder aktualisiert den 16-Bit MOD4WIN Regression-Test-Worker auf Exocomp.
 .DESCRIPTION
-    Kann sowohl remote von Daystrom aus (via SSH/SCP gegen root@192.168.10.64) als auch direkt
-    lokal auf Exocomp ausgeführt werden. KEIN Reboot und KEINE Unterbrechung laufender Dienste
-    (insbesondere vt-worker-daemon.service / HandBrakeCLI bleibt 100% unangetastet).
+    Kann sowohl remote von Daystrom aus (via SSH/SCP gegen Exocomp LXC root@192.168.10.19 oder
+    Bare-Metal ExocompA2 root@192.168.10.29) als auch direkt lokal ausgeführt werden. KEIN Reboot
+    und KEINE Unterbrechung laufender Dienste (insbesondere vt-worker-daemon.service / HandBrakeCLI
+    bleibt 100% unangetastet).
 #>
 [CmdletBinding()]
 param(
-    [string]$RemoteHost = 'root@192.168.10.64',
+    [string]$RemoteHost = 'root@192.168.10.19',
     [switch]$Local,
     [switch]$BuildBinary,
     [switch]$RebuildContainer,

@@ -23,7 +23,10 @@ param(
     [string]$ResultPath = '',
 
     [Parameter(ParameterSetName = 'Run')]
-    [int]$Workers = 48,
+    [int]$Workers = 0,
+
+    [Parameter(ParameterSetName = 'Run')]
+    [string]$MemoryLimit = '',
 
     [Parameter(ParameterSetName = 'Run')]
     [string]$Idos = '0,1,2,3',
@@ -197,13 +200,42 @@ if ($Detach) {
 } else {
     $PodmanArgs.Add('--rm')
 }
+
+# Automatische Host-Speicher-Schutzgrenze (88% MemTotal) & Worker-Sweet-Spot (~2.2x logische CPUs)
+$HostMemTotalKb = 0L
+if (Test-Path '/proc/meminfo') {
+    $MemLine = Select-String -Path '/proc/meminfo' -Pattern '^MemTotal:\s+(\d+)' | Select-Object -First 1
+    if ($MemLine) {
+        $HostMemTotalKb = [int64]$MemLine.Matches[0].Groups[1].Value
+    }
+}
+$AutoMemLimitMb = if ($HostMemTotalKb -gt 0) {
+    [int][Math]::Max(2048, [Math]::Floor(($HostMemTotalKb / 1024.0) * 0.88))
+} else {
+    12288
+}
+$EffectiveMemLimit = if (-not [string]::IsNullOrWhiteSpace($MemoryLimit)) {
+    $MemoryLimit.Trim()
+} else {
+    "${AutoMemLimitMb}m"
+}
+
+if ($Workers -le 0) {
+    $LogicalCpus = [Environment]::ProcessorCount
+    if ($LogicalCpus -lt 1) { $LogicalCpus = 8 }
+    $CpuSweetSpot = [int][Math]::Max(4, ($LogicalCpus * 2))
+    $RamCapWorkers = [int][Math]::Max(4, [Math]::Floor(($AutoMemLimitMb - 1500) / 45.0))
+    $Workers = [Math]::Min($CpuSweetSpot, $RamCapWorkers)
+}
+
 $PodmanArgs.AddRange([string[]]@(
     '--init',
     '--name', $ContainerName,
     '--security-opt', 'seccomp=unconfined',
     '--security-opt', 'label=disable',
+    "--memory=$EffectiveMemLimit",
     "--shm-size=$ShmSize",
-    '--pids-limit=16384',
+    '--pids-limit=32768',
     "--cpu-shares=$CpuShares"
 ))
 
@@ -250,7 +282,7 @@ Write-Host " MOD4WIN 16-Bit Regression-Worker auf $(hostname)" -ForegroundColor 
 Write-Host "======================================================================" -ForegroundColor Cyan
 Write-Host "Quelle:      $ResolvedSource"
 Write-Host "Ergebnisse:  $ResolvedResult"
-Write-Host "Container:   $ImageName (--shm-size=$ShmSize, --cpu-shares=$CpuShares)"
+Write-Host "Worker:      $Workers (Container: $ImageName, --memory=$EffectiveMemLimit, --shm-size=$ShmSize, --cpu-shares=$CpuShares)"
 Write-Host "Modus:       $(if ($Detach) { 'Detached (Hintergrund)' } else { 'Synchron (Live-Output)' })"
 Write-Host "----------------------------------------------------------------------" -ForegroundColor Cyan
 
