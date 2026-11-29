@@ -777,10 +777,10 @@ mod linux_wine {
 
     /// Schlanke Worker-Overrides für den laufenden Regression-Betrieb:
     /// Deaktiviert alle für 16-Bit-`MOD4WIN.EXE`/`PLAYER32.DLL` unnötigen Hintergrund-Daemons
-    /// (`services.exe`, `plugplay.exe`, `rpcss.exe`, `svchost.exe`, `winedevice.exe` = 6 gesparte Prozesse
-    /// pro Worker; senkt den RAM-Footprint von ~130 MiB auf ~30 MiB/Worker), behält aber `explorer.exe`
-    /// für die X11-Fenstererzeugung unter Headless-`Xvfb` aktiv.
-    pub const WINE_WORKER_DLL_OVERRIDES: &str = "mscoree,mshtml,winemenubuilder.exe,winedbg.exe,services.exe,plugplay.exe,rpcss.exe,svchost.exe,winedevice.exe=d";
+    /// (`wineboot.exe`, `services.exe`, `plugplay.exe`, `rpcss.exe`, `svchost.exe`, `winedevice.exe` =
+    /// gesparte Hintergrundprozesse pro Worker; senkt den RAM-Footprint von ~130 MiB auf ~30 MiB/Worker),
+    /// behält aber `explorer.exe` für die X11-Fenstererzeugung unter Headless-`Xvfb` aktiv.
+    pub const WINE_WORKER_DLL_OVERRIDES: &str = "mscoree,mshtml,winemenubuilder.exe,winedbg.exe,wineboot.exe,services.exe,plugplay.exe,rpcss.exe,svchost.exe,winedevice.exe=d";
 
     pub fn is_wine_runner(runner_bin: &str) -> bool {
         let name = Path::new(runner_bin)
@@ -973,6 +973,8 @@ mod linux_wine {
 
         let headless_ini = build_headless_mod4win_ini("R:\\");
         let _ = fs::write(win_dir.join("MOD4WIN.INI"), headless_ini.as_bytes());
+        // Unterbinde automatische `wineboot --update`-Prüfungen in allen geklonten Worker-Prefixen
+        let _ = fs::write(template_dir.join(".update-timestamp"), b"disable\n");
 
         Ok(template_dir)
     }
