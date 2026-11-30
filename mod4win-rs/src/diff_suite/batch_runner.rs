@@ -1182,8 +1182,34 @@ pub fn run_batch_m4w_diff(opts: &BatchM4wDiffOptions) -> Result<(), Box<dyn std:
         fs::create_dir_all(dir)?;
     }
 
+    let corpus_cache_path = opts.result_base.join("_corpus_files.cache");
+    let cache_header = format!("# mod_source={}", opts.mod_source.display());
     let mut all_mod_files = Vec::new();
-    collect_mod_files_recursive(&opts.mod_source, &mut all_mod_files);
+    if opts.mod_source.is_dir() && corpus_cache_path.is_file() {
+        if let Ok(cache_txt) = fs::read_to_string(&corpus_cache_path) {
+            let mut lines = cache_txt.lines();
+            if lines.next() == Some(cache_header.as_str()) {
+                for line in lines {
+                    if !line.is_empty() {
+                        all_mod_files.push(PathBuf::from(line));
+                    }
+                }
+            }
+        }
+    }
+    if all_mod_files.is_empty() {
+        collect_mod_files_recursive(&opts.mod_source, &mut all_mod_files);
+        if opts.mod_source.is_dir() && !all_mod_files.is_empty() {
+            let mut buf = String::with_capacity(all_mod_files.len().saturating_mul(80));
+            buf.push_str(&cache_header);
+            buf.push('\n');
+            for p in &all_mod_files {
+                buf.push_str(&p.to_string_lossy());
+                buf.push('\n');
+            }
+            let _ = fs::write(&corpus_cache_path, buf);
+        }
+    }
     if all_mod_files.is_empty() {
         return Err(format!(
             "Keine unterstützten Tracker-Module in '{}' gefunden.",
@@ -1306,17 +1332,83 @@ pub fn run_batch_m4w_diff(opts: &BatchM4wDiffOptions) -> Result<(), Box<dyn std:
 
     let job_guard = os_proc::WorkerJobGuard::new();
     let total_files = all_mod_files.len();
+
+    // Vorab-Index bereits abgeschlossener Reports im RAM aufbauen (vermeidet NFS-Reads beim Resume)
+    let mut completed_reports: HashSet<String> = HashSet::new();
+    let mut preload_dirs: Vec<&Path> = vec![&pass_path];
+    if !opts.retry_fails {
+        preload_dirs.push(&fail_path);
+    }
+    if !opts.retry_timeouts {
+        preload_dirs.push(&timeout_path);
+    }
+    for d in preload_dirs {
+        if let Ok(entries) = fs::read_dir(d) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    completed_reports.insert(name.to_string());
+                }
+            }
+        }
+    }
+
+    let mut pending_indices = Vec::with_capacity(total_files);
+    let mut pre_skipped_runs: usize = 0;
+    let mut pre_done_files: usize = 0;
+
+    if completed_reports.is_empty() {
+        pending_indices.extend(0..total_files);
+    } else {
+        for (idx, file_path) in all_mod_files.iter().enumerate() {
+            let safe_base_name = compute_safe_base_name(file_path, &duplicate_names);
+            let ext_lower = detect_batch_mod_format(file_path)
+                .map(|(e, _)| e)
+                .unwrap_or("mod");
+            let it_report = format!("{}.IT.TXT", safe_base_name);
+            if completed_reports.contains(&it_report) {
+                pre_skipped_runs += 1;
+                pre_done_files += 1;
+                continue;
+            }
+            if ext_lower != "it"
+                && ext_lower != "umx"
+                && m4w_dir_opt.is_some()
+                && runner_opt.is_some()
+                && idos
+                    .iter()
+                    .all(|ido| completed_reports.contains(&format!("{}.{}.TXT", safe_base_name, ido)))
+            {
+                pre_skipped_runs += idos.len();
+                pre_done_files += 1;
+                continue;
+            }
+            pending_indices.push(idx);
+        }
+        drop(completed_reports);
+        if pre_done_files > 0 {
+            println!(
+                "[Resume] {}/{} Module ({} Einzeltests) bereits fertig – {} Module verbleibend.",
+                pre_done_files,
+                total_files,
+                pre_skipped_runs,
+                pending_indices.len()
+            );
+        }
+    }
+
+    let active_workers = worker_count.min(pending_indices.len());
     let next_file_idx = AtomicUsize::new(0);
     let pass_counter = AtomicUsize::new(0);
     let fail_counter = AtomicUsize::new(0);
     let timeout_counter = AtomicUsize::new(0);
-    let skip_counter = AtomicUsize::new(0);
-    let done_files_counter = AtomicUsize::new(0);
+    let skip_counter = AtomicUsize::new(pre_skipped_runs);
+    let done_files_counter = AtomicUsize::new(pre_done_files);
     let t_start = Instant::now();
 
     std::thread::scope(|s| {
-        for worker_id in 0..worker_count {
+        for worker_id in 0..active_workers {
             let all_files_ref = &all_mod_files;
+            let pending_ref = &pending_indices;
             let dup_ref = &duplicate_names;
             let pass_ref = &pass_path;
             let fail_ref = &fail_path;
@@ -1370,10 +1462,11 @@ pub fn run_batch_m4w_diff(opts: &BatchM4wDiffOptions) -> Result<(), Box<dyn std:
                 };
 
                 loop {
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if idx >= total_files {
+                    let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if pos >= pending_ref.len() {
                         break;
                     }
+                    let idx = pending_ref[pos];
                     let file_path = &all_files_ref[idx];
                     let safe_base_name = compute_safe_base_name(file_path, dup_ref);
                     let (ext_lower_str, ext_dos_str) =
