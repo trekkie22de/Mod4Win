@@ -59,6 +59,9 @@ param(
     [switch]$Allow1Lsb,
 
     [Parameter(ParameterSetName = 'Run')]
+    [switch]$KeepSmt,
+
+    [Parameter(ParameterSetName = 'Run')]
     [switch]$Detach,
 
     [Parameter(ParameterSetName = 'Status', Mandatory = $true)]
@@ -154,6 +157,9 @@ if ($ExistingRunning) {
 $RwMountDirs = [System.Collections.Generic.HashSet[string]]::new()
 $RoMountDirs = [System.Collections.Generic.HashSet[string]]::new()
 [void]$RwMountDirs.Add($WorkerRoot)
+if (Test-Path '/mnt/scratch') {
+    [void]$RwMountDirs.Add('/mnt/scratch')
+}
 if (Test-Path '/mnt/nas') {
     [void]$RwMountDirs.Add('/mnt/nas')
 }
@@ -201,7 +207,27 @@ if ($Detach) {
     $PodmanArgs.Add('--rm')
 }
 
-# Automatische Host-Speicher-Schutzgrenze (88% MemTotal) & Worker-Sweet-Spot (~2.2x logische CPUs)
+# Auf Bare-Metal Rocky Linux 10 (Kernel 6.12.x, z. B. ExocompA2 Ryzen 9 8945HX) verhindert
+# smt/control = off den Zen-4-SRSO-ITLB-Race (srso_alias_safe_ret #PF 0x0011) bei massivem
+# 16-Bit-LDT-Churn (winevdm.exe) zu 100% (>31,5h Nonstop-Volllast ohne Reboot verifiziert).
+$SmtIsOff = $false
+if (-not (Test-Path '/run/systemd/container') -and (Test-Path '/sys/devices/system/cpu/smt/control')) {
+    $KernelRel = (& uname -r 2>$null | Select-Object -First 1)
+    $CurSmt    = (Get-Content -LiteralPath '/sys/devices/system/cpu/smt/control' -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if ($CurSmt) { $CurSmt = $CurSmt.Trim() }
+    if (-not $KeepSmt -and $KernelRel -like '6.12.*' -and $CurSmt -eq 'on') {
+        try {
+            [System.IO.File]::WriteAllText('/sys/devices/system/cpu/smt/control', "off`n")
+            $CurSmt = 'off'
+            Write-Host "[m4w-batch] Bare-Metal Kernel $KernelRel erkannt -> smt/control=off aktiviert (Zen-4-SRSO-LDT-Schutz)." -ForegroundColor Yellow
+        } catch {
+            Write-Warning "Konnte /sys/devices/system/cpu/smt/control nicht auf 'off' setzen: $_"
+        }
+    }
+    $SmtIsOff = ($CurSmt -eq 'off' -or $CurSmt -eq 'forceoff' -or $CurSmt -eq 'notsupported')
+}
+
+# Automatische Host-Speicher-Schutzgrenze (88% MemTotal) & Worker-Sweet-Spot
 $HostMemTotalKb = 0L
 if (Test-Path '/proc/meminfo') {
     $MemLine = Select-String -Path '/proc/meminfo' -Pattern '^MemTotal:\s+(\d+)' | Select-Object -First 1
@@ -221,9 +247,14 @@ $EffectiveMemLimit = if (-not [string]::IsNullOrWhiteSpace($MemoryLimit)) {
 }
 
 if ($Workers -le 0) {
-    $LogicalCpus = [Environment]::ProcessorCount
+    $NprocStr = (& nproc 2>$null | Select-Object -First 1)
+    $LogicalCpus = 0
+    if (-not [int]::TryParse("$NprocStr", [ref]$LogicalCpus) -or $LogicalCpus -lt 1) {
+        $LogicalCpus = [Environment]::ProcessorCount
+    }
     if ($LogicalCpus -lt 1) { $LogicalCpus = 8 }
-    $CpuSweetSpot = [int][Math]::Max(4, ($LogicalCpus * 2))
+    $WorkerMult = if ($SmtIsOff) { 3 } else { 2 }
+    $CpuSweetSpot = [int][Math]::Max(4, ($LogicalCpus * $WorkerMult))
     $RamCapWorkers = [int][Math]::Max(4, [Math]::Floor(($AutoMemLimitMb - 1500) / 45.0))
     $Workers = [Math]::Min($CpuSweetSpot, $RamCapWorkers)
 }

@@ -11,7 +11,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$RemoteHost = 'root@192.168.10.19',
+    [string]$RemoteHost = 'root@192.168.10.29',
     [switch]$Local,
     [switch]$BuildBinary,
     [switch]$RebuildContainer,

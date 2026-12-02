@@ -718,7 +718,15 @@ pub fn detect_module_type_with_ext(data: &[u8], ext: Option<&str>) -> Option<Mod
     // 9. 31-Instrumente Amiga/PC .MOD oder .WOW: Signatur bei Offset 1080..1084
     if data.len() >= 1084 {
         let sig = &data[1080..1084];
-        if sig == b"M.K." && is_wow_candidate(data) {
+        // In 16-Bit MOD4WIN (loaders.pas Zeilen 648–649 & 1274) wird .WOW ausschließlich
+        // bei Dateiendung .WOW aktiviert; eine explizite .MOD/.NST-Datei mit "M.K."-Signatur
+        // bleibt immer ein 4-Kanal-ProTracker-Modul (auch wenn unreferenzierte Patterns/Padding
+        // zufällig die 8-Kanal-Dateigröße treffen).
+        let has_explicit_non_wow_ext = matches!(
+            ext_clean.as_deref(),
+            Some(e) if !e.is_empty() && e != "WOW" && e != "WO_"
+        );
+        if !has_explicit_non_wow_ext && sig == b"M.K." && is_wow_candidate(data) {
             return Some(ModType::WOW);
         }
         if matches!(
@@ -1028,10 +1036,17 @@ mod tests {
             wow[952] = 0;
             wow[1080..1084].copy_from_slice(b"M.K.");
             assert_eq!(detect_module_type(&wow), Some(ModType::WOW));
+            assert_eq!(detect_module_type_with_ext(&wow, Some("wow")), Some(ModType::WOW));
+            assert_eq!(detect_module_type_with_ext(&wow, Some("mod")), Some(ModType::ProTr));
+            assert_eq!(detect_module_type_with_ext(&wow, Some(".MOD")), Some(ModType::ProTr));
             let loaded = load_module(&wow).expect("WOW load failed");
             let num_tracks = loaded.state.mi.num_tracks;
             assert_eq!(loaded.state.mi.file_type, ModType::WOW);
             assert_eq!(num_tracks, 8);
+            let loaded_as_mod = load_module_with_ext(&wow, Some("mod")).expect("MOD load failed");
+            let mod_tracks = loaded_as_mod.state.mi.num_tracks;
+            assert_eq!(loaded_as_mod.state.mi.file_type, ModType::ProTr);
+            assert_eq!(mod_tracks, 4);
         }
     }
 
