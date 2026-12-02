@@ -18,8 +18,8 @@ When the original Pascal and 386/x87 assembly source code of **Mod4Win 2.4 Beta*
 
 ### Key Highlights
 
-* **Almost 100% (~99.97%) Bit-Exact Audio & DSP Engine (`src/engine/`):**
-  * **Verified Across 10,000+ Modland Modules:** Achieves **~99.97% bit-exactness** against the original 16-bit/32-bit `MOD4WIN.EXE` + `PLAYER32.DLL` binary across a randomized test corpus of over 10,000 modules from Modland (the remaining ~0.03% stem from obscure Borland compiler bugs and uninitialized memory quirks that make no sense to replicate).
+* **99.8%+ Bit-Exact Audio & DSP Engine (`src/engine/`):**
+  * **Verified Across the Complete Playable Modland Archive (`168,003` Modules):** Achieves **`99.88%` (`> 99.8%`) strict `0 LSB` sample-by-sample bit-exactness** across all `589,839` intact full-song test runs (`99.91%` across the 19 classic 16-bit `MOD4WIN.EXE` + `PLAYER32.DLL` categories, `99.998%` across `80,752` ProTracker `.MOD` files, and `100.00%` in 15 out of 20 categories; the remaining ~0.12% stem from deliberate omissions of Borland Pascal uninitialized memory/stack quirks and minor IT2 filter edge cases). See [`MODLAND_REGRESSION_REPORT.md`](MODLAND_REGRESSION_REPORT.md) for the full per-category breakdown.
   * **13 Tracker Formats:** `.MOD` (4–32 Chn), `.NST`, `.WOW`, `.OCT`/`.OKT`, `.STM`, `.S3M`, `.669`, `.FAR`, `.MTM`, `.ULT` (v1–v4), `.XM` (FastTracker II), `.DMF` (X-Tracker v5–v8), plus full **Impulse Tracker 2.14p5** (`.IT`) and **Unreal Music Package** (`.UMX`) support including resonant filters, NNA/DCT/DCA virtual channels, and pitch/pan/filter envelopes.
   * **All Original Interpolation / Oversampling Modes (`IDO 0..6`):**
     * `IDO 0`: Off (Zero-Order Hold)
@@ -57,8 +57,9 @@ Mod4Win/
 │       ├── ui/             # Multi-window UI (Classic 2.40 & Modern skins, audio & CLI)
 │       ├── win32s_shim.rs  # Pure Win32 GDI + waveOut backend for Windows 3.1x (Win32s) / 95
 │       └── main.rs         # Application entry point & CLI
-├── build-universal.ps1     # Universal build script
-└── PROJECT_STATE.md        # Detailed technical architecture overview
+├── build-universal.ps1             # Universal build script
+├── MODLAND_REGRESSION_REPORT.md    # Per-category Modland bit-exactness statistics (168,003 modules)
+└── PROJECT_STATE.md                # Detailed technical architecture overview
 ```
 
 ---
@@ -73,7 +74,7 @@ cd mod4win-rs
 # Run in release mode
 cargo run --release
 
-# Run full test suite (45+ unit & integration tests)
+# Run full test suite (61+ unit & integration tests)
 cargo test
 
 # Headless Direct-to-Disk WAV export
