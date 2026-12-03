@@ -5,13 +5,14 @@ edition = "2024"
 description = "Bit-exact Rust port of the MOD4WIN 2.40 Beta audio engine (Kay Bruns)"
 
 [features]
-default = ["modern-host"]
+default = ["modern-host", "vlm"]
 modern-host = ["dep:cpal", "dep:pixels", "dep:winit", "dep:rfd"]
+vlm = ["dep:m68k"]
 diff-suite = []
 retro-win32 = []
 
 [dependencies]
-m68k = "0.18.4"
+m68k = { version = "0.18.4", optional = true }
 cpal = { version = "0.18.2", optional = true }
 pixels = { version = "0.17.2", optional = true }
 winit = { version = "0.30", optional = true }

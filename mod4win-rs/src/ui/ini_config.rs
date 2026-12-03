@@ -68,6 +68,7 @@ pub fn default_hotkey_bindings() -> Vec<HotkeyBinding> {
         (42, "42. Prev Instrument (Detail dialog)", "NUMPAD MINUS", 1),
         (43, "43. About this program", "A", 0),
         (44, "44. Toggle Skin (Classic / Modern)", "G", 0),
+        #[cfg(feature = "vlm")]
         (45, "45. Toggle Visualizer (VLM-1 / AVS)", "V", 0),
     ];
     defs.iter()

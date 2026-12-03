@@ -37,6 +37,7 @@ impl Mod4WinApp {
                     "ArcOptDlg"
                 }
             }
+            #[cfg(feature = "vlm")]
             WindowKind::Vlm => "Revisions",
             WindowKind::About
             | WindowKind::HelpViewer

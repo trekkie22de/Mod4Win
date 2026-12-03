@@ -430,11 +430,15 @@ impl Mod4WinApp {
             .sysbuttons_w95
             .blit_rect_to(0, sys_sy, 16, 14, frame, dw, dh, 2, 2);
 
-        // Wenn ein .IT-Modul geladen ist: 28x12 Impulse-Tracker-Badge links neben dem VLM-Button (x=311..339)
+        // Wenn ein .IT-Modul geladen ist: 28x12 Impulse-Tracker-Badge (neben VLM bzw. direkt neben Mixer)
         if is_it_mod {
+            #[cfg(feature = "vlm")]
+            let it_badge_x = 311;
+            #[cfg(not(feature = "vlm"))]
+            let it_badge_x = 347;
             self.assets
                 .ft_it
-                .blit_rect_to(0, 0, 28, 12, frame, dw, dh, 311, 3);
+                .blit_rect_to(0, 0, 28, 12, frame, dw, dh, it_badge_x, 3);
         }
 
         // Mixer / Setup / Help (33x14 aus BMIXER95 / BSETUP95 / BHELP95) bei (379, 2), (414, 2), (449, 2)
@@ -481,6 +485,7 @@ impl Mod4WinApp {
             .blit_rect_to(64, close_sy, 16, 14, frame, dw, dh, 521, 2);
 
         // Klassischer 34×14 Titelleisten-Button `VLM` links neben `Mixer` (x=343..376, y=2..15)
+        #[cfg(feature = "vlm")]
         {
             let vlm_open = self.is_window_open(WindowKind::Vlm);
             let bx = 343i32;
@@ -1509,8 +1514,11 @@ impl Mod4WinApp {
                 }
                 return;
             } else if (343..=376).contains(&vx) {
-                self.toggle_window(event_loop, WindowKind::Vlm);
-                return;
+                #[cfg(feature = "vlm")]
+                {
+                    self.toggle_window(event_loop, WindowKind::Vlm);
+                    return;
+                }
             } else if (379..=412).contains(&vx) {
                 self.pressed_btn = Some(PressedButton::Mixer);
                 self.spawn_external_mixer();

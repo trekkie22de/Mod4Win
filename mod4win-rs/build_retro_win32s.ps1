@@ -7,7 +7,12 @@
     kein CMPXCHG8B, kein MMX, kein SSE/SSE2, kein MSVCRT.DLL/NTDLL.DLL) und patcht
     anschließend die PE-Optional-Header-Felder `OperatingSystemVersion` und `SubsystemVersion`
     auf `3.10` (Windows NT 3.1 / Windows 3.11 Win32s 1.30c / Windows 95).
+    Standardmäßig wird der ressourcenintensive VLM/AVS-Visualizer (`m68k` + Jaguar-VM + AVS)
+    für echte 486/Pentium-Hardware weggelassen; per `-WithVlm` kann er optional eingebunden werden.
 #>
+param(
+    [switch]$WithVlm
+)
 $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -46,8 +51,9 @@ try {
     $env:RUSTC_BOOTSTRAP = "1"
     $env:RUST_TARGET_PATH = $ScriptDir
 
-    Write-Host "[1/3] Kompiliere mod4win-rs (Target: i486-win32s-windows-msvc, Feature: retro-win32)..." -ForegroundColor Cyan
-    cargo build --release --target i486-win32s-windows-msvc --no-default-features --features retro-win32 -Z json-target-spec -Z build-std=std,panic_abort
+    $FeatureList = if ($WithVlm) { "retro-win32,vlm" } else { "retro-win32" }
+    Write-Host "[1/3] Kompiliere mod4win-rs (Target: i486-win32s-windows-msvc, Features: $FeatureList)..." -ForegroundColor Cyan
+    cargo build --release --target i486-win32s-windows-msvc --no-default-features --features $FeatureList -Z json-target-spec -Z build-std=std,panic_abort
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build fehlgeschlagen mit Exit-Code $LASTEXITCODE"
     }

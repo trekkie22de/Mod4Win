@@ -877,6 +877,7 @@ impl Mod4WinApp {
 
             if let Some(surf) = self.windows.get_mut(&id) {
                 surf.window.set_title(&title);
+                #[cfg(feature = "vlm")]
                 if kind == WindowKind::Vlm && self.vlm_state.fullscreen {
                     surf.width = expected_w;
                     surf.height = expected_h;
@@ -974,15 +975,19 @@ impl Mod4WinApp {
                             if oid == moved_id {
                                 return None;
                             }
-                            let is_dockable = matches!(
-                                osurf.kind,
-                                WindowKind::ModuleInfo
-                                    | WindowKind::InstrumentInfo
-                                    | WindowKind::Effects
-                                    | WindowKind::QuickSelect
-                                    | WindowKind::OpenDialog
-                                    | WindowKind::Vlm
-                            );
+                            #[cfg(feature = "vlm")]
+                            let is_vlm = osurf.kind == WindowKind::Vlm;
+                            #[cfg(not(feature = "vlm"))]
+                            let is_vlm = false;
+                            let is_dockable = is_vlm
+                                || matches!(
+                                    osurf.kind,
+                                    WindowKind::ModuleInfo
+                                        | WindowKind::InstrumentInfo
+                                        | WindowKind::Effects
+                                        | WindowKind::QuickSelect
+                                        | WindowKind::OpenDialog
+                                );
                             if !is_dockable {
                                 return None;
                             }
@@ -1180,6 +1185,7 @@ impl Mod4WinApp {
             draw_modern_brand_pill(frame, dw, dh, true);
         }
         // Kompakter Hi-Fi Titelleisten-Button `VLM` links neben den Fenster-Controls (x = dw-103..dw-66, y = 4..19)
+        #[cfg(feature = "vlm")]
         draw_modern_hw_btn(
             frame,
             dw,
@@ -1892,8 +1898,11 @@ impl Mod4WinApp {
                     }
                     return;
                 } else if (w_i - 103..=w_i - 66).contains(&vx) {
-                    self.toggle_window(event_loop, WindowKind::Vlm);
-                    return;
+                    #[cfg(feature = "vlm")]
+                    {
+                        self.toggle_window(event_loop, WindowKind::Vlm);
+                        return;
+                    }
                 } else if (w_i - 61..=w_i - 45).contains(&vx) {
                     self.switch_mini_mode(event_loop, true);
                     return;

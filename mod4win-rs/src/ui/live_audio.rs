@@ -233,12 +233,16 @@ pub struct LiveAudioProcessor {
     /// Empfänger für asynchron auf einem Hintergrund-Thread geladene Module (`A-K1` / `A-P1`).
     pub pending_load_rx: Option<std::sync::mpsc::Receiver<Result<ReadyLoadedModule, String>>>,
     /// Ist das VLM-1-Fenster geöffnet?
+    #[cfg(feature = "vlm")]
     pub vlm_open: bool,
     /// Lokaler `44.1 kHz`-Staging-Puffer für `Jerry` I2S (`LRXD`/`RRXD`).
+    #[cfg(feature = "vlm")]
     pub vlm_rx_staging: VecDeque<(i16, i16)>,
     /// Bresenham-Phasenakkumulator für `cpal_sample_rate -> 44100 Hz`.
+    #[cfg(feature = "vlm")]
     pub vlm_rx_phase: u64,
     /// Warteschlange für den originalen Atari-Jaguar-Startup-Intro-Sound (nur aktiv wenn kein MOD läuft!).
+    #[cfg(feature = "vlm")]
     pub vlm_intro_tx_queue: VecDeque<(i16, i16)>,
 }
 
@@ -262,9 +266,13 @@ impl LiveAudioProcessor {
             dma_pos: 0,
             stutter_tick: 0,
             pending_load_rx: None,
+            #[cfg(feature = "vlm")]
             vlm_open: false,
+            #[cfg(feature = "vlm")]
             vlm_rx_staging: VecDeque::with_capacity(4096),
+            #[cfg(feature = "vlm")]
             vlm_rx_phase: 0,
+            #[cfg(feature = "vlm")]
             vlm_intro_tx_queue: VecDeque::with_capacity(8192),
         }
     }
@@ -453,6 +461,7 @@ impl LiveAudioProcessor {
                 apply_live_sound_settings(seq, new_settings);
             }
 
+            #[cfg(feature = "vlm")]
             if is_paused && !self.vlm_intro_tx_queue.is_empty() {
                 self.vlm_intro_tx_queue.clear();
             }
@@ -468,7 +477,10 @@ impl LiveAudioProcessor {
                     self.last_out_r = r;
                     *out_l = l;
                     *out_r = r;
-                } else if !is_playing
+                    continue;
+                }
+                #[cfg(feature = "vlm")]
+                if !is_playing
                     && !is_paused
                     && let Some((il, ir)) = self.vlm_intro_tx_queue.pop_front()
                 {
@@ -476,17 +488,18 @@ impl LiveAudioProcessor {
                     self.last_out_r = ir;
                     *out_l = il;
                     *out_r = ir;
-                } else {
-                    self.last_out_l = 0;
-                    self.last_out_r = 0;
-                    *out_l = 0;
-                    *out_r = 0;
+                    continue;
                 }
+                self.last_out_l = 0;
+                self.last_out_r = 0;
+                *out_l = 0;
+                *out_r = 0;
             }
             return;
         }
 
         // Sobald ein MOD aktiv spielt, wird eventueller Jaguar-Startup-Intro-Ton sofort verworfen
+        #[cfg(feature = "vlm")]
         if !self.vlm_intro_tx_queue.is_empty() {
             self.vlm_intro_tx_queue.clear();
         }
@@ -515,6 +528,7 @@ impl LiveAudioProcessor {
                     self.last_out_r = dr;
                     *out_l = dl;
                     *out_r = dr;
+                    #[cfg(feature = "vlm")]
                     if self.vlm_open {
                         self.vlm_rx_phase += 44_100;
                         while self.vlm_rx_phase >= out_rate {
@@ -602,6 +616,7 @@ impl LiveAudioProcessor {
             self.dma_ring[self.dma_pos % ring_len] = (final_l, final_r);
             self.dma_pos = (self.dma_pos + 1) % ring_len;
 
+            #[cfg(feature = "vlm")]
             if self.vlm_open {
                 self.vlm_rx_phase += 44_100;
                 while self.vlm_rx_phase >= out_rate {
@@ -935,30 +950,33 @@ pub fn handle_audio_cycle_and_sync(
     sync_ui_commands(ui, seq, live_proc, pending_settings);
 
     ui.live_output_sample_rate = live_proc.cpal_sample_rate;
-    live_proc.vlm_open = ui.vlm_open;
-    if ui.vlm_open {
-        while let Some(pair) = live_proc.vlm_rx_staging.pop_front() {
-            if ui.vlm_rx_pcm.len() >= 8192 {
-                ui.vlm_rx_pcm.pop_front();
-            }
-            ui.vlm_rx_pcm.push_back(pair);
-        }
-        if ui.is_playing || ui.is_paused {
-            ui.vlm_intro_tx_pcm.clear();
-            live_proc.vlm_intro_tx_queue.clear();
-        } else {
-            while let Some(pair) = ui.vlm_intro_tx_pcm.pop_front() {
-                if live_proc.vlm_intro_tx_queue.len() >= 32768 {
-                    live_proc.vlm_intro_tx_queue.pop_front();
+    #[cfg(feature = "vlm")]
+    {
+        live_proc.vlm_open = ui.vlm_open;
+        if ui.vlm_open {
+            while let Some(pair) = live_proc.vlm_rx_staging.pop_front() {
+                if ui.vlm_rx_pcm.len() >= 8192 {
+                    ui.vlm_rx_pcm.pop_front();
                 }
-                live_proc.vlm_intro_tx_queue.push_back(pair);
+                ui.vlm_rx_pcm.push_back(pair);
             }
+            if ui.is_playing || ui.is_paused {
+                ui.vlm_intro_tx_pcm.clear();
+                live_proc.vlm_intro_tx_queue.clear();
+            } else {
+                while let Some(pair) = ui.vlm_intro_tx_pcm.pop_front() {
+                    if live_proc.vlm_intro_tx_queue.len() >= 32768 {
+                        live_proc.vlm_intro_tx_queue.pop_front();
+                    }
+                    live_proc.vlm_intro_tx_queue.push_back(pair);
+                }
+            }
+        } else {
+            live_proc.vlm_rx_staging.clear();
+            live_proc.vlm_intro_tx_queue.clear();
+            ui.vlm_rx_pcm.clear();
+            ui.vlm_intro_tx_pcm.clear();
         }
-    } else {
-        live_proc.vlm_rx_staging.clear();
-        live_proc.vlm_intro_tx_queue.clear();
-        ui.vlm_rx_pcm.clear();
-        ui.vlm_intro_tx_pcm.clear();
     }
 
     let intro_scan_expired = ui.is_playing
@@ -1471,6 +1489,7 @@ mod tests {
         assert!(!ui.dehiss_auto_disabled);
     }
 
+    #[cfg(feature = "vlm")]
     #[test]
     fn test_vlm_intro_audio_when_stopped_and_cutover_to_rx_on_play() {
         let module = create_test_sine_module(false);

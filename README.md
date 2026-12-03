@@ -84,7 +84,7 @@ cargo run --release -- --render-wav track.xm output.wav --ido 3 --rate 44100 --b
 
 ### Universal & Retro Builds (PowerShell)
 * **Windows & Linux Release Bundle:** `.\build-universal.ps1`
-* **Retro Win32s / Windows 95 / NT 3.51 (i486 GDI + waveOut):** `.\mod4win-rs\build_retro_win32s.ps1`
+* **Retro Win32s / Windows 95 / NT 3.51 (i486 GDI + waveOut):** `.\mod4win-rs\build_retro_win32s.ps1` (slim without VLM/AVS by default for 486/Pentium hardware; pass `-WithVlm` to include the visualizer)
 
 ---
 

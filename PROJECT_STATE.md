@@ -95,5 +95,5 @@ cargo run --release -- --render-wav input.mod output.wav --ido 3 --rate 44100 --
 
 # Alle Release-Binaries bauen (Win64, Win32-Compat, Win32s-Retro, Linux-x64, Diff-Suite)
 pwsh -NoProfile -File ../build-universal.ps1
-pwsh -NoProfile -File ./build_retro_win32s.ps1
+pwsh -NoProfile -File ./build_retro_win32s.ps1          # Standard: schlank ohne VLM/AVS für 486/Pentium (optional: -WithVlm)
 ```

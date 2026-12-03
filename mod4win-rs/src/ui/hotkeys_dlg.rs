@@ -648,6 +648,7 @@ impl Mod4WinApp {
             44 => {
                 self.cycle_skin_live();
             }
+            #[cfg(feature = "vlm")]
             45 => {
                 self.toggle_window(event_loop, WindowKind::Vlm);
             }
@@ -1437,6 +1438,7 @@ impl Mod4WinApp {
         }
 
         // 0e5. Wenn das VLM-Fenster den Fokus hat: direkte Jaguar-Keypad-/Steuertasten
+        #[cfg(feature = "vlm")]
         if self.active_window_kind == WindowKind::Vlm && self.kind_to_id.contains_key(&WindowKind::Vlm) {
             let vlm_win = self
                 .kind_to_id
