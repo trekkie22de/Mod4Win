@@ -420,7 +420,7 @@ impl RiscCore {
         }
         if addr >= self.ctrl_base && addr < self.ctrl_base + 0x20 {
             let reg = (addr - self.ctrl_base) & 0x1C;
-            let bytenum = (addr & 3) as u32;
+            let bytenum = addr & 3;
             if reg == 0x1C {
                 let shift = (3 - bytenum) * 8;
                 self.div_control = (self.div_control & !(0xFF << shift)) | ((val as u32) << shift);
@@ -737,6 +737,12 @@ impl RiscCore {
     }
 
     fn exec_branch_target(&mut self, delayed_pc: u32, bus: &mut impl RiscBus) {
+        // Hardware undefined behavior guard: never recurse if a malformed ROM places
+        // a branch instruction inside the delay slot of another branch!
+        if self.in_delay_slot {
+            self.ds_branch_target = delayed_pc;
+            return;
+        }
         if self.flags_retire_delay > 0 {
             self.flags_retire_delay = 0;
             self.update_register_banks();
@@ -890,8 +896,8 @@ impl RiscCore {
             }
             16 => {
                 // MULT (unsigned 16x16)
-                let rm = (self.get_reg(imm1) & 0xFFFF) as u32;
-                let rn = (self.get_reg(imm2) & 0xFFFF) as u32;
+                let rm = self.get_reg(imm1) & 0xFFFF;
+                let rn = self.get_reg(imm2) & 0xFFFF;
                 let res = rm.wrapping_mul(rn);
                 self.set_zn(res);
                 self.set_reg(imm2, res);

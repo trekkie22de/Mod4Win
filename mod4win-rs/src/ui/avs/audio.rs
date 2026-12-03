@@ -91,7 +91,8 @@ impl AvsAudioAnalyzer {
 
     /// Analyze the latest PCM window (or synthesize a subtle ambient attract carrier when `mod_playing == false`).
     pub fn step_frame(&mut self, dt_sec: f32, mod_playing: bool) {
-        self.time_sec += dt_sec;
+        // Wrap smoothly after ~6.28 hours (`3600 * TAU`) so `f32` trig stays crisp on multi-hour runs
+        self.time_sec = (self.time_sec + dt_sec) % (3600.0 * TAU);
 
         if !mod_playing {
             // Subtle idle attract wave so AVS presets gently breathe when stopped

@@ -7,10 +7,12 @@
 //!   with `1/2/4/8/16/24`-bpp, `TRANS`, `REFLECT`, `RMW` saturating CRY blend, and DRAM write-back
 //! - `TOM` `INT1` CPU interrupt controller and `PIT` programmable timer.
 
+use std::sync::OnceLock;
+
 pub trait OpBus {
     fn op_read_u32(&mut self, addr: u32) -> u32;
     fn op_write_u32(&mut self, addr: u32, val: u32);
-    fn op_gpu_irq3_and_wait_obf(&mut self, ob_phrase: u64) -> bool;
+    fn op_gpu_irq3_and_wait_obf(&mut self, tom: &mut TomVideo) -> bool;
 }
 
 pub const MEMCON1: usize = 0x00;
@@ -39,8 +41,6 @@ pub const VDE: usize = 0x48;
 pub const VEB: usize = 0x4A;
 pub const VEE: usize = 0x4C;
 pub const VI: usize = 0x4E;
-pub const PIT0: usize = 0x50;
-pub const PIT1: usize = 0x52;
 pub const HEQ: usize = 0x54;
 pub const BG: usize = 0x58;
 pub const INT1: usize = 0xE0;
@@ -145,12 +145,28 @@ pub struct TomVideo {
     pub gpu_int_pending: u8,
     pub video_int_pending: u8,
 
-    pub obf_written: bool,
+    pub obf_written_flag: bool,
     pub hc_rng_counter: u16,
 }
 
-impl TomVideo {
-    pub fn new() -> Self {
+impl Default for TomVideo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct TomLuts {
+    cry_lut: Vec<[u8; 4]>,
+    rgb16_lut: Vec<[u8; 4]>,
+    mix16_lut: Vec<[u8; 4]>,
+    blend_y: Vec<u8>,
+    blend_cr: Vec<u8>,
+}
+
+static TOM_LUTS: OnceLock<TomLuts> = OnceLock::new();
+
+fn shared_tom_luts() -> &'static TomLuts {
+    TOM_LUTS.get_or_init(|| {
         let mut cry_lut = vec![[0u8; 4]; 0x10000];
         let mut rgb16_lut = vec![[0u8; 4]; 0x10000];
         let mut mix16_lut = vec![[0u8; 4]; 0x10000];
@@ -187,14 +203,26 @@ impl TomVideo {
             let r2 = (c2 + dc2).clamp(0, 0x0F) as u8;
             blend_cr[i] = (r2 << 4) | r1;
         }
-
-        let mut s = Self {
-            ram: [0; 0x4000],
+        TomLuts {
             cry_lut,
             rgb16_lut,
             mix16_lut,
             blend_y,
             blend_cr,
+        }
+    })
+}
+
+impl TomVideo {
+    pub fn new() -> Self {
+        let luts = shared_tom_luts();
+        let mut s = Self {
+            ram: [0; 0x4000],
+            cry_lut: luts.cry_lut.clone(),
+            rgb16_lut: luts.rgb16_lut.clone(),
+            mix16_lut: luts.mix16_lut.clone(),
+            blend_y: luts.blend_y.clone(),
+            blend_cr: luts.blend_cr.clone(),
             width: 352,
             height: 240,
             rows_written_cur: 0,
@@ -208,7 +236,7 @@ impl TomVideo {
             object_int_pending: 0,
             gpu_int_pending: 0,
             video_int_pending: 0,
-            obf_written: false,
+            obf_written_flag: false,
             hc_rng_counter: 0,
         };
         s.reset();
@@ -256,8 +284,8 @@ impl TomVideo {
         self.height = self.calc_mode_height();
         self.rows_written_cur = 0;
         self.rows_written_last = self.height;
-        for px in self.frame_rgba.chunks_exact_mut(4) {
-            px.copy_from_slice(&[0, 0, 0, 0xFF]);
+        for px in self.frame_rgba.as_chunks_mut::<4>().0 {
+            *px = [0, 0, 0, 0xFF];
         }
 
         self.timer_prescaler = 0;
@@ -269,7 +297,7 @@ impl TomVideo {
         self.object_int_pending = 0;
         self.gpu_int_pending = 0;
         self.video_int_pending = 0;
-        self.obf_written = false;
+        self.obf_written_flag = false;
         self.hc_rng_counter = 0;
     }
 
@@ -455,7 +483,7 @@ impl TomVideo {
 
         let off = (offset & 0x3FFF) as usize;
         if off == OBF || off == OBF + 1 {
-            self.obf_written = true;
+            self.obf_written_flag = true;
         }
         if off == INT1 {
             self.clear_pending_irqs(data);
@@ -630,7 +658,7 @@ impl TomVideo {
 
         let hp = self.get16(HP);
         if (halfline & 1) != 0 {
-            self.set16(HC, 0x0400 | if hp > 0 { (hp + 1) / 2 } else { 0 });
+            self.set16(HC, 0x0400 | hp.div_ceil(2));
             return false;
         }
         self.set16(HC, 0);
@@ -844,9 +872,7 @@ impl TomVideo {
                             let dwidth = (p1 & 0x0FFC_0000) >> 15;
                             while remainder < 0x20 {
                                 remainder += vscale;
-                                if height > 0 {
-                                    height -= 1;
-                                }
+                                height = height.saturating_sub(1);
                                 data = data.wrapping_add(dwidth);
                             }
                             let mut new_p0 = p0 & !0xFFFF_F800_00FF_C000;
@@ -866,8 +892,8 @@ impl TomVideo {
                 2 => {
                     // OBJECT_TYPE_GPU
                     self.set_current_object(p0);
-                    self.obf_written = false;
-                    if !bus.op_gpu_irq3_and_wait_obf(p0) {
+                    self.obf_written_flag = false;
+                    if !bus.op_gpu_irq3_and_wait_obf(self) {
                         break;
                     }
                 }
@@ -945,7 +971,7 @@ impl TomVideo {
 
     fn process_fixed_bitmap(&mut self, p0: u64, p1: u64, bus: &mut impl OpBus) {
         let depth = ((p1 >> 12) & 7) as usize;
-        let xpos = (((((p1 as u16) << 4) as i16) >> 4)) as i32;
+        let xpos = ((((p1 as u16) << 4) as i16) >> 4) as i32;
         let mut iwidth = ((p1 >> 28) & 0x3FF) as i32;
         let mut data = ((p0 >> 40) & 0xFF_FFF8) as u32;
         let mut first_pix = (((p1 >> 49) & 0x3F) & 0x3E) as u32;
@@ -1182,7 +1208,7 @@ impl TomVideo {
             return;
         }
         let depth = ((p1 >> 12) & 7) as usize;
-        let xpos = (((((p1 as u16) << 4) as i16) >> 4)) as i32;
+        let xpos = ((((p1 as u16) << 4) as i16) >> 4) as i32;
         let mut iwidth = ((p1 >> 28) & 0x3FF) as i32;
         if iwidth == 0 {
             iwidth = 1;

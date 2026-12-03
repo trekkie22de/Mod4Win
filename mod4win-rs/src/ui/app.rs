@@ -319,16 +319,13 @@ pub struct UiSharedState {
     /// Echt gemessener Stereo-Ausgangspegel `(L, R)` (`0..=64`) direkt aus dem gemischten PCM-Ausgabepuffer
     /// (berücksichtigt Mono/Stereo/Surround, Panning, Kanal-Mutes und PreAmp exakt so, wie es zu hören ist).
     pub output_vu_lr: (u8, u8),
-    /// Lock-geschützter Post-Mixer-Stereo-Ringpuffer (`1024` Frames) für die Virtual Light Machine (`VLM-1`).
-    pub vlm_pcm_ring: Vec<(i16, i16)>,
-    pub vlm_pcm_write_pos: usize,
-    /// Ist das VLM-1-Fenster aktuell geöffnet?
+    /// Ist das VLM-1 / AVS Visualisierungs-Fenster aktuell geöffnet?
     pub vlm_open: bool,
     /// Aktive Hardware-Samplerate des Live-Audio-Ausgabegeräts (z. B. `44100` oder `48000` Hz).
     pub live_output_sample_rate: u32,
-    /// Kontinuierlicher `44.1 kHz` Post-Mixer-Stereo-PCM-Stream für `Jerry` I2S (`ians.s` 64-Bin-FFT).
+    /// Kontinuierlicher `44.1 kHz` Post-Mixer-Stereo-PCM-Stream für `Jerry` I2S (`ians.s` 64-Bin-FFT) / AVS.
     pub vlm_rx_pcm: VecDeque<(i16, i16)>,
-    /// Resampelter `Jerry`-Startup-Sound des Jaguar-BIOS-Intros (wird NUR abgespielt, wenn kein MOD läuft!).
+    /// Resampelter `Jerry`-Startup-Sound des Jaguar-BIOS-Intros (wird NUR im echten Stopp-Zustand abgespielt!).
     pub vlm_intro_tx_pcm: VecDeque<(i16, i16)>,
     pub channel_notes: [u8; 32],
     pub channel_insts: [u8; 32],
@@ -455,10 +452,8 @@ impl UiSharedState {
             pending_load_file: None,
             channel_vols: [(0, 0); 32],
             output_vu_lr: (0, 0),
-            vlm_pcm_ring: vec![(0, 0); super::vlm_win::VLM_PCM_RING_LEN],
-            vlm_pcm_write_pos: 0,
             vlm_open: false,
-            live_output_sample_rate: 44_100,
+            live_output_sample_rate: 48_000,
             vlm_rx_pcm: VecDeque::with_capacity(4096),
             vlm_intro_tx_pcm: VecDeque::with_capacity(8192),
             channel_notes: [0; 32],
@@ -536,13 +531,6 @@ impl UiSharedState {
         }
         let mut peak_l = 0u32;
         let mut peak_r = 0u32;
-        let ring_len = self.vlm_pcm_ring.len();
-        if ring_len > 0 {
-            for &(l, r) in frames {
-                self.vlm_pcm_ring[self.vlm_pcm_write_pos % ring_len] = (l, r);
-                self.vlm_pcm_write_pos = self.vlm_pcm_write_pos.wrapping_add(1);
-            }
-        }
         for &(l, r) in frames {
             let al = (l as i32).unsigned_abs();
             let ar = (r as i32).unsigned_abs();
@@ -581,20 +569,6 @@ impl UiSharedState {
             self.output_vu_lr.1.saturating_sub(3).max(target_r)
         };
         self.output_vu_lr = (next_l, next_r);
-    }
-
-    /// Liest die jüngsten `256` Stereo-Frames aus dem Post-Mixer-Ringpuffer für die VLM-1.
-    pub fn snapshot_vlm_pcm_window(&self) -> [(i16, i16); 256] {
-        let mut out = [(0i16, 0i16); 256];
-        let ring_len = self.vlm_pcm_ring.len();
-        if ring_len == 0 {
-            return out;
-        }
-        let start = self.vlm_pcm_write_pos.wrapping_sub(256);
-        for (i, slot) in out.iter_mut().enumerate() {
-            *slot = self.vlm_pcm_ring[start.wrapping_add(i) % ring_len];
-        }
-        out
     }
 
     /// Setzt eine kurze Banner-Nachricht (für ~2.2 Sekunden) in der Haupt-Anzeige `Main_Info`.
@@ -2491,6 +2465,10 @@ impl Mod4WinApp {
         self.scale_factor = clamped;
         self.setup_cfg.gui_scale = clamped;
         for surf in self.windows.values_mut() {
+            if surf.kind == WindowKind::Vlm && self.vlm_state.fullscreen {
+                surf.window.request_redraw();
+                continue;
+            }
             let phys_w = ((surf.width as f64) * clamped).round().max(32.0) as u32;
             let phys_h = ((surf.height as f64) * clamped).round().max(32.0) as u32;
             surf.needs_aspect_snap = false;
@@ -2544,6 +2522,12 @@ impl Mod4WinApp {
                     return (MODERN_ABOUT_W, MODERN_ABOUT_H);
                 }
                 WindowKind::Vlm => {
+                    if self.vlm_state.fullscreen {
+                        return (
+                            super::vlm_win::VLM_FULLSCREEN_W,
+                            super::vlm_win::VLM_FULLSCREEN_H,
+                        );
+                    }
                     return (
                         super::vlm_win::VLM_MODERN_WIN_W,
                         super::vlm_win::VLM_MODERN_WIN_H,
@@ -2591,10 +2575,19 @@ impl Mod4WinApp {
             WindowKind::HelpViewer => (HELP_WINDOW_WIDTH, HELP_WINDOW_HEIGHT),
             WindowKind::FileMenu => (212, 68),
             WindowKind::ConfirmDialog => (398, 124),
-            WindowKind::Vlm => (
-                super::vlm_win::VLM_CLASSIC_WIN_W,
-                super::vlm_win::VLM_CLASSIC_WIN_H,
-            ),
+            WindowKind::Vlm => {
+                if self.vlm_state.fullscreen {
+                    (
+                        super::vlm_win::VLM_FULLSCREEN_W,
+                        super::vlm_win::VLM_FULLSCREEN_H,
+                    )
+                } else {
+                    (
+                        super::vlm_win::VLM_CLASSIC_WIN_W,
+                        super::vlm_win::VLM_CLASSIC_WIN_H,
+                    )
+                }
+            }
         }
     }
 
@@ -2633,6 +2626,9 @@ impl Mod4WinApp {
                 }
                 WindowKind::About => {
                     return (w, h, crate::APP_ABOUT_MODERN_TITLE.to_string());
+                }
+                WindowKind::Vlm => {
+                    return (w, h, "[16] Visualizer (VLM-1 / AVS)".to_string());
                 }
                 _ => {}
             }
@@ -3139,15 +3135,15 @@ impl Mod4WinApp {
             st.info_scroll_epoch = Instant::now();
         }
         if kind == WindowKind::Vlm {
-            let mod_playing = if let Ok(mut st) = self.shared_state.lock() {
+            let (mod_playing, allow_intro) = if let Ok(mut st) = self.shared_state.lock() {
                 st.vlm_open = true;
                 st.vlm_rx_pcm.clear();
                 st.vlm_intro_tx_pcm.clear();
-                st.is_playing && !st.is_paused
+                (st.is_playing && !st.is_paused, !st.is_playing && !st.is_paused)
             } else {
-                false
+                (false, false)
             };
-            self.vlm_state.on_window_opened(mod_playing);
+            self.vlm_state.on_window_opened(mod_playing, allow_intro);
         }
         let state = self.shared_state.lock().unwrap().clone();
         if kind == WindowKind::OpenDialog {
@@ -3475,9 +3471,11 @@ impl Mod4WinApp {
                 .and_then(|surf| surf.window.outer_position().ok().map(|p| (p.x, p.y)))
         });
         if let Some((px, py)) = closed_pos
-            && !matches!(kind, WindowKind::FileMenu | WindowKind::ConfirmDialog) {
-                self.record_window_position(kind, px, py);
-            }
+            && !matches!(kind, WindowKind::FileMenu | WindowKind::ConfirmDialog)
+            && !(kind == WindowKind::Vlm && self.vlm_state.fullscreen)
+        {
+            self.record_window_position(kind, px, py);
+        }
         let clamped_scale = self.scale_factor.clamp(0.5, 4.0);
         self.setup_cfg.gui_scale = clamped_scale;
         let open_keys = self.collect_open_window_keys();
@@ -5537,15 +5535,21 @@ mod tests {
         assert!(total_cols_500 > cols_500);
         assert!(hscroll_500, "500 tracks exceeding screen columns must enable horizontal scrollbar");
 
-        // Action 44 (`Toggle Skin`) ist standardmäßig auf `G` gelegt und frei umbelegbar
+        // Action 44 (`Toggle Skin`) & Action 45 (`Toggle Visualizer`) sind frei umbelegbar
         let defs = default_hotkey_bindings();
-        assert_eq!(defs.len(), 44);
+        assert_eq!(defs.len(), 45);
         let hk44 = defs
             .iter()
             .find(|h| h.action_id == 44)
             .expect("Action 44 must exist");
         assert_eq!(hk44.key_name, "G");
         assert_eq!(hk44.state, 0);
+        let hk45 = defs
+            .iter()
+            .find(|h| h.action_id == 45)
+            .expect("Action 45 must exist");
+        assert_eq!(hk45.key_name, "V");
+        assert_eq!(hk45.state, 0);
 
         // Escape-Suppression nach Dialog-Close verhindert unbeabsichtigten Playback-Stopp auf `Main`
         assert!(!app.is_escape_stop_suppressed());

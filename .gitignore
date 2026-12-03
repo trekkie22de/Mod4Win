@@ -45,15 +45,29 @@ MOD4WIN.PKS
 # Externe User-ROMs (Atari Jaguar / JagCD BYOR — niemals einchecken!)
 /jaguar/
 /roms/
+/bios/
 /mod4win-rs/jaguar/
 /mod4win-rs/roms/
+/mod4win-rs/bios/
 /mod4win-rs/assets/jaguar/
 *.abs
 *.ABS
 *.j64
 *.J64
+*.jag
+*.JAG
+*.rom
+*.ROM
 jagbios.bin
 JAGBIOS.BIN
+cdbios.bin
+CDBIOS.BIN
+jagcd.bin
+JAGCD.BIN
+jaguarcd.bin
+JAGUARCD.BIN
+vlm.bin
+VLM.BIN
 
 # Lokale KI-/Editor-Regeln & Betriebssystem-Dateien
 /.antigravityrules

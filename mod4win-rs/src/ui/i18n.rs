@@ -196,6 +196,7 @@ impl LocaleCatalog {
             ("win", "hotkey_title") => ("titles".into(), "hotkey_240".into()),
             ("win", "archive_title") => ("titles".into(), "archive_240".into()),
             ("win", "about_title") => ("titles".into(), "about_240".into()),
+            ("win", "vlm_title") => ("titles".into(), "vlm_240".into()),
             ("win", "help_title") => ("titles".into(), "help_prefix".into()),
             ("setup", "direct_to_disk") => ("setup".into(), "dev_hdd".into()),
             ("setup", "state_on") => ("setup".into(), "on".into()),
@@ -360,8 +361,8 @@ mod tests {
             );
         }
 
-        // Alle 44 Hotkeys müssen in beiden Sprachen vorhanden sein
-        for id in 1..=44 {
+        // Alle 45 Hotkeys müssen in beiden Sprachen vorhanden sein
+        for id in 1..=45 {
             let lbl_de = de.hotkey_label(id, "");
             let lbl_en = en.hotkey_label(id, "");
             assert!(!lbl_de.is_empty(), "hk_{:02} fehlt in de.ini", id);

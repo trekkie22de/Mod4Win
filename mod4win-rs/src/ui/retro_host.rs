@@ -2206,6 +2206,9 @@ impl RetroWaveOutEngine {
             dummy_finished: Arc::new(AtomicBool::new(false)),
         };
 
+        if let Ok(mut st) = ui_state.lock() {
+            st.live_output_sample_rate = actual_rate;
+        }
         // Sofort alle vorbereiteten Puffer initial befüllen und per waveOutWrite einreihen
         engine.refill_completed_buffers(ui_state, seq_mutex);
         engine

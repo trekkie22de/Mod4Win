@@ -73,8 +73,8 @@ pub enum SymmetryMode {
 pub fn warp_feedback_grid(
     prev_rgba: &[u8],
     dst_rgba: &mut [u8],
-    grid_u: &mut [i32; GRID_VERTS],
-    grid_v: &mut [i32; GRID_VERTS],
+    grid_u: &mut [i32],
+    grid_v: &mut [i32],
     mode: WarpMode,
     wrap_edges: bool,
     decay_rgb: [u16; 3], // 0..=256 per-channel persistence
@@ -360,8 +360,8 @@ pub fn blur_5tap_in_place(fb: &mut [u8], scratch: &mut [u8]) {
 
 /// True 2D wave-equation ripple step (`Trans / Water` in Winamp AVS) refracting `src` -> `dst`.
 pub fn step_water_refraction(
-    h_cur: &mut [i16; AVS_W * AVS_H],
-    h_prev: &mut [i16; AVS_W * AVS_H],
+    h_cur: &mut Box<[i16]>,
+    h_prev: &mut Box<[i16]>,
     src_rgba: &[u8],
     dst_rgba: &mut [u8],
 ) {

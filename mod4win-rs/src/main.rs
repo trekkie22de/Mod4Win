@@ -1085,6 +1085,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             48000
         };
+        if let Ok(mut st) = shared_ui_state.lock() {
+            st.live_output_sample_rate = sample_rate;
+        }
         let channels = if default_config.channels() > 0 {
             default_config.channels()
         } else {

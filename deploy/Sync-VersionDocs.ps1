@@ -30,12 +30,14 @@ if (-not [string]::IsNullOrWhiteSpace($pre)) {
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
-# 1. README.md
-$readmePath = Join-Path $RootDir "README.md"
-if (Test-Path $readmePath) {
-    $rt = [System.IO.File]::ReadAllText($readmePath, [System.Text.Encoding]::UTF8)
-    $rt = [regex]::Replace($rt, 'MOD4WIN [3-9]\.\d{2}(?:\.\d+)?(?:\s+(?:Beta|RC)(?:\s+\d+)?)?', "MOD4WIN $dispVer")
-    [System.IO.File]::WriteAllText($readmePath, $rt, $utf8NoBom)
+# 1. README.md & PROJECT_STATE.md
+foreach ($docName in @("README.md", "PROJECT_STATE.md")) {
+    $docPath = Join-Path $RootDir $docName
+    if (Test-Path $docPath) {
+        $dt = [System.IO.File]::ReadAllText($docPath, [System.Text.Encoding]::UTF8)
+        $dt = [regex]::Replace($dt, 'MOD4WIN [3-9]\.\d{2}(?:\.\d+)?(?:\s+(?:Beta|RC)(?:\s+\d+)?)?', "MOD4WIN $dispVer")
+        [System.IO.File]::WriteAllText($docPath, $dt, $utf8NoBom)
+    }
 }
 
 # 2. help/help_*.html & mod4win-rs/help/help_*.html

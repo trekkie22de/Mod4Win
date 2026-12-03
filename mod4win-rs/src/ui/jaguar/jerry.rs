@@ -15,10 +15,8 @@ use super::wavetable::wavetable_rom;
 
 pub const NTSC_SYS_CLOCK: u64 = 26_590_906;
 
-pub const IRQ2_EXTERNAL: u16 = 0x01;
 pub const IRQ2_TIMER1: u16 = 0x02;
 pub const IRQ2_TIMER2: u16 = 0x04;
-pub const IRQ2_ASI: u16 = 0x08;
 pub const IRQ2_SSI: u16 = 0x10;
 
 const SMODE_INTERNAL: u16 = 0x0001;
@@ -67,7 +65,7 @@ pub struct JerryTickEvents {
 }
 
 pub struct JerryIo {
-    ram: Box<[u8; 0x10000]>,
+    ram: Box<[u8]>,
 
     // Programmable Interval Timers (tick at full NTSC_SYS_CLOCK)
     pit1_prescaler: u16,
@@ -90,7 +88,6 @@ pub struct JerryIo {
     // Controller matrix ($F14000..$F14003)
     joy_ram: [u8; 4],
     joysticks_enabled: bool,
-    pub audio_enabled: bool,
     pub pad0_buttons: [bool; 21],
 
     // I2S / DAC registers ($F1A148..$F1A157)
@@ -107,8 +104,8 @@ pub struct JerryIo {
     slave_phase: u64,
 
     // Captured I2S TX ring for resampling Jaguar Startup Intro audio to host rate
-    tx_ring_l: Box<[i16; I2S_RING_SIZE]>,
-    tx_ring_r: Box<[i16; I2S_RING_SIZE]>,
+    tx_ring_l: Box<[i16]>,
+    tx_ring_r: Box<[i16]>,
     tx_write_pos: u64,
     tx_read_phase: f64,
     pub tx_nonzero_samples: u64,
@@ -117,10 +114,16 @@ pub struct JerryIo {
     rx_pcm: VecDeque<(i16, i16)>,
 }
 
+impl Default for JerryIo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl JerryIo {
     pub fn new() -> Self {
         let mut s = Self {
-            ram: Box::new([0; 0x10000]),
+            ram: vec![0u8; 0x10000].into_boxed_slice(),
             pit1_prescaler: 0xFFFF,
             pit1_divider: 0xFFFF,
             pit1_counter: 0,
@@ -134,7 +137,6 @@ impl JerryIo {
             asiclk: 0,
             joy_ram: [0; 4],
             joysticks_enabled: false,
-            audio_enabled: false,
             pad0_buttons: [false; 21],
             ltxd: 0,
             rtxd: 0,
@@ -145,8 +147,8 @@ impl JerryIo {
             sstat: 1,
             master_counter: 64 * 20,
             slave_phase: 0,
-            tx_ring_l: Box::new([0; I2S_RING_SIZE]),
-            tx_ring_r: Box::new([0; I2S_RING_SIZE]),
+            tx_ring_l: vec![0i16; I2S_RING_SIZE].into_boxed_slice(),
+            tx_ring_r: vec![0i16; I2S_RING_SIZE].into_boxed_slice(),
             tx_write_pos: 0,
             tx_read_phase: 0.0,
             tx_nonzero_samples: 0,
@@ -157,9 +159,7 @@ impl JerryIo {
     }
 
     pub fn reset(&mut self) {
-        self.ram[..0xD000].fill(0);
-        self.ram[0xD000..0xE000].copy_from_slice(wavetable_rom());
-        self.ram[0xE000..].fill(0);
+        self.ram.fill(0);
 
         self.pit1_prescaler = 0xFFFF;
         self.pit1_divider = 0xFFFF;
@@ -178,7 +178,6 @@ impl JerryIo {
 
         self.joy_ram = [0; 4];
         self.joysticks_enabled = false;
-        self.audio_enabled = false;
         self.pad0_buttons = [false; 21];
 
         self.ltxd = 0;
@@ -386,7 +385,6 @@ impl JerryIo {
                     self.lrxd = 0;
                     self.rrxd = 0;
                 }
-                self.capture_tx_sample(self.ltxd, self.rtxd);
                 self.sstat = 1;
                 ev.dsp_ssi_irq = true;
                 if (self.int_mask & IRQ2_SSI) != 0 {
@@ -445,20 +443,14 @@ impl JerryIo {
                             data &= 0xFFFE;
                         }
                     }
-                    1 => {
-                        if self.pad0_buttons[JagButton::B as usize] {
-                            data &= 0xFFFD;
-                        }
+                    1 if self.pad0_buttons[JagButton::B as usize] => {
+                        data &= 0xFFFD;
                     }
-                    2 => {
-                        if self.pad0_buttons[JagButton::C as usize] {
-                            data &= 0xFFFD;
-                        }
+                    2 if self.pad0_buttons[JagButton::C as usize] => {
+                        data &= 0xFFFD;
                     }
-                    3 => {
-                        if self.pad0_buttons[JagButton::Option as usize] {
-                            data &= 0xFFFD;
-                        }
+                    3 if self.pad0_buttons[JagButton::Option as usize] => {
+                        data &= 0xFFFD;
                     }
                     _ => {}
                 }
@@ -474,7 +466,6 @@ impl JerryIo {
         self.joy_ram[off] = (data >> 8) as u8;
         self.joy_ram[off + 1] = (data & 0xFF) as u8;
         if off == 0 {
-            self.audio_enabled = (data & 0x0100) != 0;
             self.joysticks_enabled = (data & 0x8000) != 0;
         }
     }
@@ -666,7 +657,11 @@ impl JerryIo {
             return;
         }
         if (0xF14000..=0xF14003).contains(&addr) {
-            self.joystick_write_u16(addr & 0x02, data as u16);
+            let lane = (addr & 0x03) as usize;
+            self.joy_ram[lane] = data;
+            if lane == 0 {
+                self.joysticks_enabled = (data & 0x80) != 0;
+            }
             return;
         }
         if (0xF14000..=0xF1A0FF).contains(&addr) {

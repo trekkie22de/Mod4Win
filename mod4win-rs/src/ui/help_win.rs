@@ -37,11 +37,11 @@ impl Mod4WinApp {
                     "ArcOptDlg"
                 }
             }
+            WindowKind::Vlm => "Revisions",
             WindowKind::About
             | WindowKind::HelpViewer
             | WindowKind::FileMenu
-            | WindowKind::ConfirmDialog
-            | WindowKind::Vlm => "HauptDlg",
+            | WindowKind::ConfirmDialog => "HauptDlg",
         }
     }
 

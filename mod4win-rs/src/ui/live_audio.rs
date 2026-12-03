@@ -453,6 +453,10 @@ impl LiveAudioProcessor {
                 apply_live_sound_settings(seq, new_settings);
             }
 
+            if is_paused && !self.vlm_intro_tx_queue.is_empty() {
+                self.vlm_intro_tx_queue.clear();
+            }
+
             for (out_l, out_r) in out_frames.iter_mut() {
                 if self.fade_out_remaining > 0 {
                     self.fade_out_remaining -= 1;
@@ -464,7 +468,10 @@ impl LiveAudioProcessor {
                     self.last_out_r = r;
                     *out_l = l;
                     *out_r = r;
-                } else if let Some((il, ir)) = self.vlm_intro_tx_queue.pop_front() {
+                } else if !is_playing
+                    && !is_paused
+                    && let Some((il, ir)) = self.vlm_intro_tx_queue.pop_front()
+                {
                     self.last_out_l = il;
                     self.last_out_r = ir;
                     *out_l = il;
@@ -496,6 +503,7 @@ impl LiveAudioProcessor {
         }
 
         // Optionaler 1995er SoundBlaster-DMA-Ringpuffer-Stutter (`--authentic-stutter` + Puffer = 00.0s)
+        let out_rate = (self.cpal_sample_rate.max(1)) as u64;
         let ring_len = self.dma_ring.len().max(1);
         if stutter_active {
             self.stutter_tick = self.stutter_tick.wrapping_add(1);
@@ -507,14 +515,22 @@ impl LiveAudioProcessor {
                     self.last_out_r = dr;
                     *out_l = dl;
                     *out_r = dr;
+                    if self.vlm_open {
+                        self.vlm_rx_phase += 44_100;
+                        while self.vlm_rx_phase >= out_rate {
+                            self.vlm_rx_phase -= out_rate;
+                            if self.vlm_rx_staging.len() >= 8192 {
+                                self.vlm_rx_staging.pop_front();
+                            }
+                            self.vlm_rx_staging.push_back((dl, dr));
+                        }
+                    }
                 }
                 return;
             }
         } else {
             self.stutter_tick = 0;
         }
-
-        let out_rate = (self.cpal_sample_rate.max(1)) as u64;
 
         for (out_l, out_r) in out_frames.iter_mut() {
             // Neue Sequencer-Ticks nachrendern, sobald weniger als 2 Stützpunkte in der Queue liegen.
@@ -927,7 +943,7 @@ pub fn handle_audio_cycle_and_sync(
             }
             ui.vlm_rx_pcm.push_back(pair);
         }
-        if ui.is_playing && !ui.is_paused {
+        if ui.is_playing || ui.is_paused {
             ui.vlm_intro_tx_pcm.clear();
             live_proc.vlm_intro_tx_queue.clear();
         } else {

@@ -31,7 +31,6 @@ pub enum ScopeKind {
 
 #[derive(Clone, Copy, Debug)]
 struct AvsPresetSpec {
-    name: &'static str,
     warp: WarpMode,
     scope: ScopeKind,
     symmetry: SymmetryMode,
@@ -76,13 +75,13 @@ struct FountainDot {
 
 pub struct AvsEngine {
     pub audio: AvsAudioAnalyzer,
-    fb_cur: Box<[u8; AVS_W * AVS_H * 4]>,
-    fb_prev: Box<[u8; AVS_W * AVS_H * 4]>,
-    fb_scratch: Box<[u8; AVS_W * AVS_H * 4]>,
-    grid_u: Box<[i32; GRID_VERTS]>,
-    grid_v: Box<[i32; GRID_VERTS]>,
-    water_a: Box<[i16; AVS_W * AVS_H]>,
-    water_b: Box<[i16; AVS_W * AVS_H]>,
+    fb_cur: Box<[u8]>,
+    fb_prev: Box<[u8]>,
+    fb_scratch: Box<[u8]>,
+    grid_u: Box<[i32]>,
+    grid_v: Box<[i32]>,
+    water_a: Box<[i16]>,
+    water_b: Box<[i16]>,
     stars: Vec<Star3D>,
     fountain: Vec<FountainDot>,
     rng_state: u32,
@@ -103,23 +102,23 @@ impl Default for AvsEngine {
 
 impl AvsEngine {
     pub fn new() -> Self {
-        let mut fb_cur = Box::new([0u8; AVS_W * AVS_H * 4]);
-        let mut fb_prev = Box::new([0u8; AVS_W * AVS_H * 4]);
-        for px in fb_cur.chunks_exact_mut(4) {
+        let mut fb_cur = vec![0u8; AVS_W * AVS_H * 4].into_boxed_slice();
+        let mut fb_prev = vec![0u8; AVS_W * AVS_H * 4].into_boxed_slice();
+        for px in fb_cur.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
-        for px in fb_prev.chunks_exact_mut(4) {
+        for px in fb_prev.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         let mut eng = Self {
             audio: AvsAudioAnalyzer::new(),
             fb_cur,
             fb_prev,
-            fb_scratch: Box::new([0u8; AVS_W * AVS_H * 4]),
-            grid_u: Box::new([0i32; GRID_VERTS]),
-            grid_v: Box::new([0i32; GRID_VERTS]),
-            water_a: Box::new([0i16; AVS_W * AVS_H]),
-            water_b: Box::new([0i16; AVS_W * AVS_H]),
+            fb_scratch: vec![0u8; AVS_W * AVS_H * 4].into_boxed_slice(),
+            grid_u: vec![0i32; GRID_VERTS].into_boxed_slice(),
+            grid_v: vec![0i32; GRID_VERTS].into_boxed_slice(),
+            water_a: vec![0i16; AVS_W * AVS_H].into_boxed_slice(),
+            water_b: vec![0i16; AVS_W * AVS_H].into_boxed_slice(),
             stars: Vec::with_capacity(180),
             fountain: Vec::with_capacity(320),
             rng_state: 0x1995_0420,
@@ -173,7 +172,12 @@ impl AvsEngine {
     }
 
     pub fn preset_title(&self) -> &'static str {
-        Self::spec_for(self.bank, self.sub).name
+        Self::preset_title_for(self.bank)
+    }
+
+    #[inline]
+    pub fn preset_title_for(bank: usize) -> &'static str {
+        BANK_TITLES[bank.min(9)]
     }
 
     fn spec_for(bank: usize, sub: usize) -> AvsPresetSpec {
@@ -231,7 +235,7 @@ impl AvsEngine {
             2 => [ScopeKind::HarmonicRings, ScopeKind::StarfieldBurst, ScopeKind::PolarRoseScope][s % 3],
             3 => [ScopeKind::SpectrumHorizon, ScopeKind::HarmonicRings, ScopeKind::DualOscilloscope][s % 3],
             4 => SCOPES[(s + 1) % 10],
-            5 => if s % 2 == 0 { ScopeKind::DotFountain3D } else { ScopeKind::StarfieldBurst },
+            5 => if s.is_multiple_of(2) { ScopeKind::DotFountain3D } else { ScopeKind::StarfieldBurst },
             6 => [ScopeKind::DualOscilloscope, ScopeKind::HelixRibbon, ScopeKind::LissajousKnot][s % 3],
             7 => SCOPES[(s * 3) % 10],
             8 => [ScopeKind::BassSpinBlades, ScopeKind::SpectrumHorizon, ScopeKind::LaserPolygonWeb][s % 3],
@@ -264,7 +268,6 @@ impl AvsEngine {
         };
 
         AvsPresetSpec {
-            name: BANK_TITLES[b],
             warp,
             scope,
             symmetry,
@@ -296,7 +299,7 @@ impl AvsEngine {
         let spec = Self::spec_for(self.bank, self.sub);
 
         if self.audio.is_beat {
-            if (self.audio.beat_count % 4) == 0 {
+            if self.audio.beat_count.is_multiple_of(4) {
                 self.roto_dir = -self.roto_dir;
             }
             self.hue_offset = (self.hue_offset + 0.085).rem_euclid(1.0);
@@ -369,7 +372,7 @@ impl AvsEngine {
         // 5. User Strobe Flash (`Space` / `X` / `STRB` button)
         if self.strobe_flash > 0.02 {
             let boost = (self.strobe_flash * 170.0) as u16;
-            for px in self.fb_cur.chunks_exact_mut(4) {
+            for px in self.fb_cur.as_chunks_mut::<4>().0 {
                 px[0] = ((px[0] as u16) + boost).min(255) as u8;
                 px[1] = ((px[1] as u16) + boost).min(255) as u8;
                 px[2] = ((px[2] as u16) + boost).min(255) as u8;
@@ -656,13 +659,13 @@ impl AvsEngine {
             ScopeKind::LaserPolygonWeb => {
                 let verts = 5 + (self.sub % 5); // 5..9 vertices
                 let rad = 52.0 + 38.0 * bass + 18.0 * treb + 16.0 * beat;
-                let mut pts = Vec::with_capacity(verts);
-                for v in 0..verts {
+                let mut pts = [(0i32, 0i32); 9];
+                for (v, pt) in pts[..verts].iter_mut().enumerate() {
                     let u = (v as f32) / (verts as f32);
                     let a = u * TAU + self.spin_angle * 1.5;
                     let sp = self.audio.spec_r[(v * 20) % AVS_POINTS];
                     let r = rad * (0.75 + 0.45 * sp);
-                    pts.push(((hw + r * a.cos()) as i32, (hh + r * a.sin()) as i32));
+                    *pt = ((hw + r * a.cos()) as i32, (hh + r * a.sin()) as i32);
                 }
                 for i in 0..verts {
                     let c1 = palette_color(
@@ -766,7 +769,9 @@ mod tests {
             let (rgba, stride, w, h) = avs.frame_rgba();
             assert_eq!((stride, w, h), (AVS_W, AVS_W, AVS_H));
             let lit = rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[0] > 8 || px[1] > 8 || px[2] > 8)
                 .count();
             assert!(

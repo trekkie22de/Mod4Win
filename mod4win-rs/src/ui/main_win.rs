@@ -430,11 +430,11 @@ impl Mod4WinApp {
             .sysbuttons_w95
             .blit_rect_to(0, sys_sy, 16, 14, frame, dw, dh, 2, 2);
 
-        // Wenn ein .IT-Modul geladen ist: 28x12 Impulse-Tracker-Badge in der Titelleiste
+        // Wenn ein .IT-Modul geladen ist: 28x12 Impulse-Tracker-Badge links neben dem VLM-Button (x=311..339)
         if is_it_mod {
             self.assets
                 .ft_it
-                .blit_rect_to(0, 0, 28, 12, frame, dw, dh, 347, 3);
+                .blit_rect_to(0, 0, 28, 12, frame, dw, dh, 311, 3);
         }
 
         // Mixer / Setup / Help (33x14 aus BMIXER95 / BSETUP95 / BHELP95) bei (379, 2), (414, 2), (449, 2)

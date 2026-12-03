@@ -877,6 +877,19 @@ impl Mod4WinApp {
 
             if let Some(surf) = self.windows.get_mut(&id) {
                 surf.window.set_title(&title);
+                if kind == WindowKind::Vlm && self.vlm_state.fullscreen {
+                    surf.width = expected_w;
+                    surf.height = expected_h;
+                    let _ = surf.pixels.resize_buffer(expected_w, expected_h);
+                    {
+                        let frame = surf.pixels.frame_mut();
+                        let copy_len = frame.len().min(render_buf.len());
+                        frame[..copy_len].copy_from_slice(&render_buf[..copy_len]);
+                    }
+                    let _ = surf.pixels.render();
+                    surf.window.request_redraw();
+                    continue;
+                }
                 let phys_w = ((expected_w as f64) * scale).round().max(32.0) as u32;
                 let phys_h = ((expected_h as f64) * scale).round().max(32.0) as u32;
                 surf.width = expected_w;

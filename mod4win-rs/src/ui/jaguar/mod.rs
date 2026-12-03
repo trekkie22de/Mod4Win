@@ -45,7 +45,6 @@ const VLM_SIG_WS: [u8; 16] = [
 pub struct JaguarRomSet {
     pub vlm_abs: Vec<u8>,
     pub jagbios: Option<Vec<u8>>,
-    pub source_dir: PathBuf,
 }
 
 impl JaguarRomSet {
@@ -136,7 +135,7 @@ impl JaguarRomSet {
             }
             if raw[off..off + 16] == VLM_SIG_WS {
                 let mut out = raw[off..off + VLM_PAYLOAD_SIZE].to_vec();
-                for pair in out.chunks_exact_mut(2) {
+                for pair in out.as_chunks_mut::<2>().0 {
                     pair.swap(0, 1);
                 }
                 return Some(out);
@@ -151,14 +150,22 @@ impl JaguarRomSet {
         if raw.len() != BIOS_ROM_SIZE {
             return None;
         }
+        let valid_vectors = |ssp: u32, pc: u32| -> bool {
+            (0x0000_0400..=0x0020_0000).contains(&ssp)
+                && (ssp & 1) == 0
+                && (0x00E0_0000..0x00E2_0000).contains(&pc)
+                && (pc & 1) == 0
+        };
+        let ssp_be = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
         let pc_be = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
-        if (0x00E0_0000..0x00E2_0000).contains(&pc_be) {
+        if valid_vectors(ssp_be, pc_be) {
             return Some(raw.to_vec());
         }
+        let ssp_ws = u32::from_be_bytes([raw[1], raw[0], raw[3], raw[2]]);
         let pc_ws = u32::from_be_bytes([raw[5], raw[4], raw[7], raw[6]]);
-        if (0x00E0_0000..0x00E2_0000).contains(&pc_ws) {
+        if valid_vectors(ssp_ws, pc_ws) {
             let mut out = raw.to_vec();
-            for pair in out.chunks_exact_mut(2) {
+            for pair in out.as_chunks_mut::<2>().0 {
                 pair.swap(0, 1);
             }
             return Some(out);
@@ -171,6 +178,10 @@ impl JaguarRomSet {
             return false;
         };
         let lower = fname.to_ascii_lowercase();
+        if lower == "jagbios2.rom" {
+            // Series M boot ROM uses a different RSA entry than Series K ($F032EC)
+            return false;
+        }
         if matches!(
             lower.as_str(),
             "jagcd.rom"
@@ -181,7 +192,6 @@ impl JaguarRomSet {
                 | "jaguarcd.bin"
                 | "jagbios.bin"
                 | "jagbios.rom"
-                | "jagbios2.rom"
                 | "jagboot.rom"
                 | "jaguar.rom"
                 | "vlm.abs"
@@ -198,7 +208,7 @@ impl JaguarRomSet {
     /// Scans all `candidate_dirs()` for a Jaguar CD BIOS (`jagcd.rom` / `cdbios.bin` / `.j64` / `vlm.abs`)
     /// and optional Jaguar console boot ROM (`jagbios.bin` / `jagboot.rom`).
     pub fn discover() -> Option<Self> {
-        let mut found_vlm: Option<(Vec<u8>, PathBuf)> = None;
+        let mut found_vlm: Option<Vec<u8>> = None;
         let mut found_bios: Option<Vec<u8>> = None;
 
         for dir in Self::candidate_dirs() {
@@ -229,7 +239,7 @@ impl JaguarRomSet {
                 if found_vlm.is_none()
                     && let Some(vlm) = Self::extract_vlm_from_bytes(&bytes)
                 {
-                    found_vlm = Some((vlm, dir.clone()));
+                    found_vlm = Some(vlm);
                 }
                 if found_vlm.is_some() && found_bios.is_some() {
                     break;
@@ -240,11 +250,10 @@ impl JaguarRomSet {
             }
         }
 
-        let (vlm_abs, source_dir) = found_vlm?;
+        let vlm_abs = found_vlm?;
         Some(Self {
             vlm_abs,
             jagbios: found_bios,
-            source_dir,
         })
     }
 }
@@ -254,7 +263,6 @@ pub const VLM_BASE_ADDR: u32 = 0x0019_2000;
 pub const VLM_AUDIO_ENTRY: u32 = 0x0019_203E;
 pub const VLM_FN_SKIDOO: u32 = 0x0019_5076;
 pub const VLM_FN_GM: u32 = 0x0019_6814;
-pub const VLM_VAR_STARTED: u32 = 0x001A_E030;
 pub const VLM_VAR_ACTION: u32 = 0x001A_E524;
 pub const VLM_VAR_SKID: u32 = 0x001A_F05E;
 pub const VLM_VAR_IMATRIX: u32 = 0x001A_F068;
@@ -265,13 +273,12 @@ const BIOS_ROM_PARK_PC: u32 = 0x00E0_05DC;
 
 /// Shared memory & peripheral fabric accessible to all bus masters without borrow conflicts.
 struct SharedFabric {
-    dram: Box<[u8; DRAM_SIZE]>,
-    cart_rom: Box<[u8; CART_ROM_SIZE]>,
-    bios_rom: Option<Box<[u8; BIOS_ROM_SIZE]>>,
-    gpu_sram: Box<[u8; 0x1000]>,
-    dsp_sram: Box<[u8; 0x2000]>,
+    dram: Box<[u8]>,
+    cart_rom: Box<[u8]>,
+    bios_rom: Option<Box<[u8]>>,
+    gpu_sram: Box<[u8]>,
+    dsp_sram: Box<[u8]>,
     tom: Option<Box<TomVideo>>,
-    obf_written_during_op: bool,
     blitter: Blitter,
     jerry: JerryIo,
     pending_gpu_int0: bool,
@@ -281,25 +288,22 @@ struct SharedFabric {
 
 impl SharedFabric {
     fn new(roms: &JaguarRomSet) -> Self {
-        let mut cart_rom = Box::new([0xFFu8; CART_ROM_SIZE]);
+        let mut cart_rom = vec![0xFFu8; CART_ROM_SIZE].into_boxed_slice();
         Self::build_cart_image(&mut cart_rom, &roms.vlm_abs);
         let bios_rom = roms.jagbios.as_ref().and_then(|b| {
             if b.len() == BIOS_ROM_SIZE {
-                let mut arr = Box::new([0u8; BIOS_ROM_SIZE]);
-                arr.copy_from_slice(b);
-                Some(arr)
+                Some(b.clone().into_boxed_slice())
             } else {
                 None
             }
         });
         Self {
-            dram: Box::new([0u8; DRAM_SIZE]),
+            dram: vec![0u8; DRAM_SIZE].into_boxed_slice(),
             cart_rom,
             bios_rom,
-            gpu_sram: Box::new([0u8; 0x1000]),
-            dsp_sram: Box::new([0u8; 0x2000]),
+            gpu_sram: vec![0u8; 0x1000].into_boxed_slice(),
+            dsp_sram: vec![0u8; 0x2000].into_boxed_slice(),
             tom: Some(Box::new(TomVideo::new())),
-            obf_written_during_op: false,
             blitter: Blitter::new(),
             jerry: JerryIo::new(),
             pending_gpu_int0: false,
@@ -318,7 +322,7 @@ impl SharedFabric {
         self.tom.as_deref_mut().expect("TomVideo present")
     }
 
-    fn build_cart_image(cart: &mut [u8; CART_ROM_SIZE], vlm_abs: &[u8]) {
+    fn build_cart_image(cart: &mut [u8], vlm_abs: &[u8]) {
         cart.fill(0x00);
 
         // Cartridge header at $800400:
@@ -350,11 +354,11 @@ impl SharedFabric {
             0x21FC, 0x0000, 0x0404, 0x0100, // MOVE.L #$00000404, ($0100).W
             // Copy `vlm.abs` ($810000 -> $192000)
             0x41F9, 0x0081, 0x0000, // LEA $00810000, A0
-            0x43F9, 0x0019, 0x2000, // LEA $00192000, A1
+            0x43F9, (VLM_BASE_ADDR >> 16) as u16, VLM_BASE_ADDR as u16, // LEA $00192000, A1
             0x303C, long_count_minus_1, // MOVE.W #27626, D0
             0x22D8, // loop: MOVE.L (A0)+, (A1)+
             0x51C8, 0xFFFC, // DBRA D0, loop
-            0x4EF9, 0x0019, 0x203E, // JMP $0019203E (`audio:`)
+            0x4EF9, (VLM_AUDIO_ENTRY >> 16) as u16, VLM_AUDIO_ENTRY as u16, // JMP $0019203E (`audio:`)
         ];
         let mut off = 0x2000usize;
         for w in stub_words {
@@ -481,23 +485,22 @@ impl SharedFabric {
         ((self.mem_read_u16(addr) as u32) << 16) | (self.mem_read_u16(addr.wrapping_add(2)) as u32)
     }
 
-    fn mem_write_u8(&mut self, addr: u32, val: u8) {
+    fn mem_write_u8(&mut self, addr: u32, val: u8, who: BusMaster) {
         let a = addr & 0x00FF_FFFF;
         match a {
             0x0000_0000..=0x007F_FFFF => {
                 self.dram[(a as usize) & (DRAM_SIZE - 1)] = val;
             }
             0x00F0_2200..=0x00F0_229F | 0x00F0_A200..=0x00F0_A29F => {
-                self.blitter.write_u8(a & 0xFF, val);
+                if who != BusMaster::Blitter {
+                    self.blitter.write_u8(a & 0xFF, val);
+                }
             }
             0x00F0_3000..=0x00F0_3FFF | 0x00F0_B000..=0x00F0_BFFF => {
                 self.gpu_sram[(a & 0x0FFF) as usize] = val;
             }
             0x00F0_0000..=0x00F0_FFFF => {
                 let norm = a & !0x8000;
-                if norm == 0x00F0_0026 || norm == 0x00F0_0027 {
-                    self.obf_written_during_op = true;
-                }
                 let ja = self.jerry.irq_request_active();
                 if let Some(tom) = self.tom.as_deref_mut()
                     && tom.write_u8(norm, val, ja)
@@ -515,16 +518,18 @@ impl SharedFabric {
         }
     }
 
-    fn mem_write_u16(&mut self, addr: u32, val: u16, _who: BusMaster) {
+    fn mem_write_u16(&mut self, addr: u32, val: u16, who: BusMaster) {
         let a = addr & 0x00FF_FFFF;
         match a {
             0x0000_0000..=0x007F_FFFF => {
                 self.dram_set_u16(a, val);
             }
             0x00F0_2200..=0x00F0_229F | 0x00F0_A200..=0x00F0_A29F => {
-                let mut blitter = std::mem::replace(&mut self.blitter, Blitter::new());
-                blitter.write_u16(a & 0xFF, val, self);
-                self.blitter = blitter;
+                if who != BusMaster::Blitter {
+                    let mut blitter = std::mem::take(&mut self.blitter);
+                    blitter.write_u16(a & 0xFF, val, self);
+                    self.blitter = blitter;
+                }
             }
             0x00F0_3000..=0x00F0_3FFE | 0x00F0_B000..=0x00F0_BFFE => {
                 let off = (a & 0x0FFE) as usize;
@@ -532,9 +537,6 @@ impl SharedFabric {
             }
             0x00F0_0000..=0x00F0_FFFF => {
                 let norm = a & !0x8000;
-                if norm == 0x00F0_0026 {
-                    self.obf_written_during_op = true;
-                }
                 let ja = self.jerry.irq_request_active();
                 if let Some(tom) = self.tom.as_deref_mut()
                     && tom.write_u16(norm, val, ja)
@@ -556,9 +558,11 @@ impl SharedFabric {
     fn mem_write_u32(&mut self, addr: u32, val: u32, who: BusMaster) {
         let a = addr & 0x00FF_FFFF;
         if (0x00F0_2200..=0x00F0_229C).contains(&a) || (0x00F0_A200..=0x00F0_A29C).contains(&a) {
-            let mut blitter = std::mem::replace(&mut self.blitter, Blitter::new());
-            blitter.write_u32(a & 0xFF, val, self);
-            self.blitter = blitter;
+            if who != BusMaster::Blitter {
+                let mut blitter = std::mem::take(&mut self.blitter);
+                blitter.write_u32(a & 0xFF, val, self);
+                self.blitter = blitter;
+            }
             return;
         }
         self.mem_write_u16(a, (val >> 16) as u16, who);
@@ -581,7 +585,7 @@ impl BlitBus for SharedFabric {
     }
     #[inline]
     fn blit_write_u8(&mut self, addr: u32, val: u8) {
-        self.mem_write_u8(addr, val);
+        self.mem_write_u8(addr, val, BusMaster::Blitter);
     }
     #[inline]
     fn blit_write_u16(&mut self, addr: u32, val: u16) {
@@ -594,10 +598,23 @@ impl BlitBus for SharedFabric {
 }
 
 /// Bus adapter used when stepping one RISC core (`gpu` or `dsp`) while also allowing
-/// cross-access to the *other* RISC core's control registers!
+/// cross-access to the *other* RISC core's control registers (and live `TomVideo` access
+/// during synchronous Object Processor `IRQ3`).
 struct RiscBusAdapter<'a> {
     fabric: &'a mut SharedFabric,
     other_risc: &'a mut RiscCore,
+    tom_override: Option<&'a mut TomVideo>,
+}
+
+impl RiscBusAdapter<'_> {
+    #[inline]
+    fn is_tom_video_mmio(a: u32) -> bool {
+        (0x00F0_0000..=0x00F0_FFFF).contains(&a)
+            && !(0x00F0_2200..=0x00F0_229F).contains(&a)
+            && !(0x00F0_A200..=0x00F0_A29F).contains(&a)
+            && !(0x00F0_3000..=0x00F0_3FFF).contains(&a)
+            && !(0x00F0_B000..=0x00F0_BFFF).contains(&a)
+    }
 }
 
 /// Inner bus when forwarding a cross-RISC control register read/write.
@@ -631,8 +648,8 @@ impl RiscBus for FabricOnlyRiscBus<'_> {
         self.0.mem_read_u32(addr)
     }
     #[inline]
-    fn write_u8(&mut self, addr: u32, val: u8, _who: BusMaster) {
-        self.0.mem_write_u8(addr, val);
+    fn write_u8(&mut self, addr: u32, val: u8, who: BusMaster) {
+        self.0.mem_write_u8(addr, val, who);
     }
     #[inline]
     fn write_u16(&mut self, addr: u32, val: u16, who: BusMaster) {
@@ -697,6 +714,11 @@ impl RiscBus for RiscBusAdapter<'_> {
             let mut fb = FabricOnlyRiscBus(self.fabric);
             return self.other_risc.mmio_read_u8(a, &mut fb, who);
         }
+        if Self::is_tom_video_mmio(a)
+            && let Some(tom) = self.tom_override.as_deref_mut()
+        {
+            return tom.read_u8(a & !0x8000);
+        }
         self.fabric.mem_read_u8(a)
     }
 
@@ -709,6 +731,11 @@ impl RiscBus for RiscBusAdapter<'_> {
         if self.other_risc.kind == RiscKind::Dsp && (0x00F1_A100..0x00F1_A124).contains(&a) {
             let mut fb = FabricOnlyRiscBus(self.fabric);
             return self.other_risc.mmio_read_u16(a, &mut fb, who);
+        }
+        if Self::is_tom_video_mmio(a)
+            && let Some(tom) = self.tom_override.as_deref_mut()
+        {
+            return tom.read_u16(a & !0x8000);
         }
         self.fabric.mem_read_u16(a)
     }
@@ -726,6 +753,10 @@ impl RiscBus for RiscBusAdapter<'_> {
             let mut fb = FabricOnlyRiscBus(self.fabric);
             return self.other_risc.mmio_read_u32(a, &mut fb, who);
         }
+        if Self::is_tom_video_mmio(a) && self.tom_override.is_some() {
+            return ((self.read_u16(a, who) as u32) << 16)
+                | (self.read_u16(a.wrapping_add(2), who) as u32);
+        }
         self.fabric.mem_read_u32(a)
     }
 
@@ -741,7 +772,16 @@ impl RiscBus for RiscBusAdapter<'_> {
             self.other_risc.mmio_write_u8(a, val, &mut fb, who);
             return;
         }
-        self.fabric.mem_write_u8(a, val);
+        if Self::is_tom_video_mmio(a)
+            && let Some(tom) = self.tom_override.as_deref_mut()
+        {
+            let ja = self.fabric.jerry.irq_request_active();
+            if tom.write_u8(a & !0x8000, val, ja) {
+                self.fabric.pending_m68k_irq_check = true;
+            }
+            return;
+        }
+        self.fabric.mem_write_u8(a, val, who);
     }
 
     fn write_u16(&mut self, addr: u32, val: u16, who: BusMaster) {
@@ -754,6 +794,15 @@ impl RiscBus for RiscBusAdapter<'_> {
         if self.other_risc.kind == RiscKind::Dsp && (0x00F1_A100..0x00F1_A120).contains(&a) {
             let mut fb = FabricOnlyRiscBus(self.fabric);
             self.other_risc.mmio_write_u16(a, val, &mut fb, who);
+            return;
+        }
+        if Self::is_tom_video_mmio(a)
+            && let Some(tom) = self.tom_override.as_deref_mut()
+        {
+            let ja = self.fabric.jerry.irq_request_active();
+            if tom.write_u16(a & !0x8000, val, ja) {
+                self.fabric.pending_m68k_irq_check = true;
+            }
             return;
         }
         self.fabric.mem_write_u16(a, val, who);
@@ -771,10 +820,32 @@ impl RiscBus for RiscBusAdapter<'_> {
             self.other_risc.mmio_write_u32(a, val, &mut fb, who);
             return;
         }
+        if Self::is_tom_video_mmio(a) && self.tom_override.is_some() {
+            self.write_u16(a, (val >> 16) as u16, who);
+            self.write_u16(a.wrapping_add(2), val as u16, who);
+            return;
+        }
         self.fabric.mem_write_u32(a, val, who);
     }
 
     fn on_risc_cpuint(&mut self, kind: RiscKind) {
+        if let Some(tom) = self.tom_override.as_deref_mut() {
+            match kind {
+                RiscKind::Gpu => {
+                    tom.gpu_int_pending = 1;
+                    if tom.irq_enabled(IRQ_GPU) {
+                        self.fabric.pending_m68k_irq_check = true;
+                    }
+                }
+                RiscKind::Dsp => {
+                    tom.jerry_int_pending = 1;
+                    if tom.irq_enabled(IRQ_DSP) {
+                        self.fabric.pending_m68k_irq_check = true;
+                    }
+                }
+            }
+            return;
+        }
         FabricOnlyRiscBus(self.fabric).on_risc_cpuint(kind);
     }
 
@@ -867,7 +938,7 @@ impl AddressBus for M68kBusView<'_> {
             self.dsp.mmio_write_u8(a, value, &mut fb, BusMaster::M68k);
             return;
         }
-        self.fabric.mem_write_u8(a, value);
+        self.fabric.mem_write_u8(a, value, BusMaster::M68k);
     }
 
     fn write_word(&mut self, address: u32, value: u16) {
@@ -945,21 +1016,26 @@ impl OpBus for OpBusAdapter<'_> {
         self.fabric.mem_write_u32(addr, val, BusMaster::Op);
     }
 
-    fn op_gpu_irq3_and_wait_obf(&mut self, _ob_phrase: u64) -> bool {
+    fn op_gpu_irq3_and_wait_obf(&mut self, tom: &mut TomVideo) -> bool {
         if !self.gpu.can_capture_irq() || !self.gpu.op_irq_enabled() {
             return false;
         }
-        self.fabric.obf_written_during_op = false;
+        tom.obf_written_flag = false;
         {
             let mut bus = RiscBusAdapter {
                 fabric: self.fabric,
                 other_risc: self.dsp,
+                tom_override: Some(tom),
             };
             self.gpu.set_irq_line(3, true, &mut bus);
             // Run GPU in small chunks until its OP ISR writes `OBF` ($F00026)
             for _ in 0..32 {
                 self.gpu.exec(64, &mut bus);
-                if bus.fabric.obf_written_during_op || !self.gpu.is_running() {
+                let obf_done = bus
+                    .tom_override
+                    .as_deref()
+                    .is_some_and(|t| t.obf_written_flag);
+                if obf_done || !self.gpu.is_running() {
                     break;
                 }
             }
@@ -1016,7 +1092,6 @@ impl JaguarVm {
         self.fabric.gpu_sram.fill(0);
         self.fabric.dsp_sram.fill(0);
         self.fabric.tom_mut().reset();
-        self.fabric.obf_written_during_op = false;
         self.fabric.blitter.reset();
         self.fabric.jerry.reset();
         self.fabric.pending_gpu_int0 = false;
@@ -1239,6 +1314,7 @@ impl JaguarVm {
             let mut bus = RiscBusAdapter {
                 fabric: &mut self.fabric,
                 other_risc: &mut self.dsp,
+                tom_override: None,
             };
             self.gpu.set_irq_line(0, true, &mut bus);
         }
@@ -1247,6 +1323,7 @@ impl JaguarVm {
             let mut bus = RiscBusAdapter {
                 fabric: &mut self.fabric,
                 other_risc: &mut self.gpu,
+                tom_override: None,
             };
             self.dsp.set_irq_line(0, true, &mut bus);
         }
@@ -1259,6 +1336,10 @@ impl JaguarVm {
         if self.booted_with_intro && !self.is_in_intro() {
             self.booted_with_intro = false;
             self.fabric.jerry.discard_tx_audio();
+        } else if self.booted_with_intro && self.frame_count > 600 {
+            // Safety watchdog (~10s): if a non-Series-K boot ROM fails RSA handoff,
+            // cut straight over to Jeff Minter's `VLM-1` instead of staying on a red cube.
+            self.boot_direct_vlm();
         }
 
         let vp_raw = self.fabric.tom().vp() & 0x07FF;
@@ -1292,6 +1373,7 @@ impl JaguarVm {
                     let mut bus = RiscBusAdapter {
                         fabric: &mut self.fabric,
                         other_risc: &mut self.dsp,
+                        tom_override: None,
                     };
                     self.gpu.set_irq_line(4, true, &mut bus); // GPUIRQ_VIDEO
                 }
@@ -1326,6 +1408,7 @@ impl JaguarVm {
                     let mut bus = RiscBusAdapter {
                         fabric: &mut self.fabric,
                         other_risc: &mut self.dsp,
+                        tom_override: None,
                     };
                     self.gpu.set_irq_line(2, true, &mut bus); // GPUIRQ_TIMER
                 }
@@ -1339,6 +1422,7 @@ impl JaguarVm {
                     let mut bus = RiscBusAdapter {
                         fabric: &mut self.fabric,
                         other_risc: &mut self.gpu,
+                        tom_override: None,
                     };
                     if jev.dsp_ssi_irq {
                         self.dsp.set_irq_line(1, true, &mut bus); // DSPIRQ_SSI
@@ -1375,6 +1459,7 @@ impl JaguarVm {
                     let mut bus = RiscBusAdapter {
                         fabric: &mut self.fabric,
                         other_risc: &mut self.dsp,
+                        tom_override: None,
                     };
                     self.gpu.exec(r_clks as i32, &mut bus);
                     if !self.gpu.is_running() && self.bios_rsa_armed && !self.bios_rsa_done {
@@ -1406,6 +1491,7 @@ impl JaguarVm {
                     let mut bus = RiscBusAdapter {
                         fabric: &mut self.fabric,
                         other_risc: &mut self.gpu,
+                        tom_override: None,
                     };
                     self.dsp.exec(r_clks as i32, &mut bus);
                 }
@@ -1433,7 +1519,7 @@ mod tests {
         let mut sum = [0u64; 3];
         for y in 0..h {
             let row = &rgba[y * stride * 4..(y * stride + w) * 4];
-            for px in row.chunks_exact(4) {
+            for px in row.as_chunks::<4>().0 {
                 if px[0] > 8 || px[1] > 8 || px[2] > 8 {
                     lit += 1;
                     sum[0] += px[0] as u64;
@@ -1470,7 +1556,7 @@ mod tests {
         buf.extend_from_slice(&0u32.to_le_bytes());
         for y in (0..h).rev() {
             let src = &rgba[y * stride * 4..(y * stride + w) * 4];
-            for px in src.chunks_exact(4) {
+            for px in src.as_chunks::<4>().0 {
                 buf.push(px[2]); // B
                 buf.push(px[1]); // G
                 buf.push(px[0]); // R

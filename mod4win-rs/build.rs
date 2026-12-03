@@ -242,7 +242,7 @@ fn inject_help_version(raw_html: &[u8], display_ver: &str) -> Vec<u8> {
     let target_app = format!("MOD4WIN {display_ver}");
     let expanded = text.replace("{{VERSION}}", display_ver);
 
-    // Also normalize any `"MOD4WIN 3.XX"` occurrences (e.g. `3.00`..`3.99`) to `target_app`
+    // Also normalize any `"MOD4WIN 3.XX[.PP][ Beta N| RC N]"` occurrences to `target_app`
     // while leaving `"MOD4WIN 2.xx"` historical references untouched!
     let bytes = expanded.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() + 64);
@@ -258,6 +258,30 @@ fn inject_help_version(raw_html: &[u8], display_ver: &str) -> Vec<u8> {
         {
             out.extend_from_slice(target_app.as_bytes());
             i += 12;
+            // Consume optional `.PATCH` suffix (e.g. `.10`)
+            if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            // Consume optional ` Beta[ N]` / ` RC[ N]` pre-release suffix
+            let rem = &expanded[i..];
+            for kw in [" Beta", " RC"] {
+                if let Some(after_kw) = rem.strip_prefix(kw) {
+                    i += kw.len();
+                    if let Some(after_sp) = after_kw.strip_prefix(' ') {
+                        let digits = after_sp
+                            .bytes()
+                            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'.')
+                            .count();
+                        if digits > 0 {
+                            i += 1 + digits;
+                        }
+                    }
+                    break;
+                }
+            }
         } else {
             out.push(bytes[i]);
             i += 1;

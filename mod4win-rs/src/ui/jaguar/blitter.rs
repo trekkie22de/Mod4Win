@@ -74,6 +74,12 @@ pub struct Blitter {
     hung_icount: u16,
 }
 
+impl Default for Blitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Blitter {
     pub fn new() -> Self {
         Self {
@@ -703,8 +709,9 @@ impl Blitter {
         let dst_phrase_mode = if dsta2 { a2_phrase_mode } else { a1_phrase_mode };
         let mut colour_index: usize = 0;
         let mut px_phrase: i32 = 0;
+        let mut remaining_ops: u64 = 4_194_304;
 
-        while outer_loop > 0 {
+        'outer: while outer_loop > 0 {
             outer_loop -= 1;
             let a1_start = a1_x as u32;
             let a2_start = a2_x as u32;
@@ -715,6 +722,10 @@ impl Blitter {
 
             let mut inner_loop = n_pixels;
             while inner_loop > 0 {
+                if remaining_ops == 0 {
+                    break 'outer;
+                }
+                remaining_ops -= 1;
                 inner_loop -= 1;
                 let mut srczdata = 0u32;
                 let mut writedata = 0u32;
@@ -818,12 +829,16 @@ impl Blitter {
                                 let s = ((srcdata & 0xFF) as u8 as i8) as i16;
                                 let d = (dstdata & 0xFF) as i16;
                                 writedata = (s + d).clamp(0, 0xFF) as u32;
+                            } else {
+                                writedata &= 0xFF;
                             }
-                            writedata |= (srcdata & 0xF00).wrapping_add(dstdata & 0xF00);
-                            if !topnen && writedata > 0xFFF {
-                                writedata &= 0xFFF;
-                            }
-                            writedata |= (srcdata & 0xF000).wrapping_add(dstdata & 0xF000);
+                            let nib_lo = (srcdata & 0xF00) + (dstdata & 0xF00);
+                            writedata |= if !topnen && nib_lo > 0xF00 {
+                                0xF00
+                            } else {
+                                nib_lo & 0xF00
+                            };
+                            writedata |= (srcdata & 0xF000).wrapping_add(dstdata & 0xF000) & 0xF000;
                         } else {
                             if lfu_nan {
                                 writedata |= !srcdata & !dstdata;
@@ -951,14 +966,20 @@ impl Blitter {
                                 self.read_rdata(PATTERNDATA, a2_x, a2_flags, a2_phrase_mode);
                         } else if adddsel {
                             writedata = (srcdata & 0xFF) + (dstdata & 0xFF);
-                            if !topben && writedata > 0xFF {
-                                writedata = 0xFF;
+                            if !topben {
+                                let s = ((srcdata & 0xFF) as u8 as i8) as i16;
+                                let d = (dstdata & 0xFF) as i16;
+                                writedata = (s + d).clamp(0, 0xFF) as u32;
+                            } else {
+                                writedata &= 0xFF;
                             }
-                            writedata |= (srcdata & 0xF00).wrapping_add(dstdata & 0xF00);
-                            if !topnen && writedata > 0xFFF {
-                                writedata = 0xFFF;
-                            }
-                            writedata |= (srcdata & 0xF000).wrapping_add(dstdata & 0xF000);
+                            let nib_lo = (srcdata & 0xF00) + (dstdata & 0xF00);
+                            writedata |= if !topnen && nib_lo > 0xF00 {
+                                0xF00
+                            } else {
+                                nib_lo & 0xF00
+                            };
+                            writedata |= (srcdata & 0xF000).wrapping_add(dstdata & 0xF000) & 0xF000;
                         } else {
                             if lfu_nan {
                                 writedata |= !srcdata & !dstdata;
@@ -1011,12 +1032,12 @@ impl Blitter {
                     a2_y = a2_y.wrapping_add(a2_yadd) & a2_mask_y;
                     if !dsta2 {
                         a1_x = a1_x.wrapping_add(a1_xadd);
-                        if bpp_src > 0 && (bit_pos % bpp_src) == 0 {
+                        if bpp_src > 0 && bit_pos.is_multiple_of(bpp_src) {
                             a2_x = a2_x.wrapping_add(a2_xadd) & a2_mask_x;
                         }
                     } else {
                         a2_x = a2_x.wrapping_add(a2_xadd) & a2_mask_x;
-                        if bpp_src > 0 && (bit_pos % bpp_src) == 0 {
+                        if bpp_src > 0 && bit_pos.is_multiple_of(bpp_src) {
                             a1_x = a1_x.wrapping_add(a1_xadd);
                         }
                     }

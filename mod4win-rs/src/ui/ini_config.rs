@@ -68,6 +68,7 @@ pub fn default_hotkey_bindings() -> Vec<HotkeyBinding> {
         (42, "42. Prev Instrument (Detail dialog)", "NUMPAD MINUS", 1),
         (43, "43. About this program", "A", 0),
         (44, "44. Toggle Skin (Classic / Modern)", "G", 0),
+        (45, "45. Toggle Visualizer (VLM-1 / AVS)", "V", 0),
     ];
     defs.iter()
         .map(|&(action_id, label, key_name, state)| HotkeyBinding {
@@ -603,14 +604,25 @@ impl Mod4WinIniConfig {
                 "HOTKEYS" => {
                     if let Some(id_str) = key.strip_prefix("KEY").or_else(|| key.strip_prefix("Key"))
                         && let Ok(act_id) = id_str.parse::<u8>()
-                            && let Some((k_name, st_str)) = val.rsplit_once('|')
-                                && let Ok(st_val) = st_str.trim().parse::<u8>()
-                                    && let Some(hk) =
-                                        cfg.hotkeys.iter_mut().find(|h| h.action_id == act_id)
-                                    {
-                                        hk.key_name = k_name.trim().to_string();
-                                        hk.state = st_val & 0x07;
-                                    }
+                        && let Some((k_name, st_str)) = val.rsplit_once('|')
+                        && let Ok(st_val) = st_str.trim().parse::<u8>()
+                    {
+                        let norm_key = k_name.trim().to_string();
+                        let norm_st = st_val & 0x07;
+                        // Falls ein älteres MOD4WIN.INI eine andere Aktion (< 45) explizit auf `V|0` gelegt hatte,
+                        // kollisionsfrei den Default von Aktion 45 räumen, solange KEY45 selbst noch nicht im INI stand.
+                        if act_id != 45 && norm_st == 0 && norm_key.eq_ignore_ascii_case("V")
+                            && let Some(hk45) = cfg.hotkeys.iter_mut().find(|h| h.action_id == 45)
+                            && hk45.key_name.eq_ignore_ascii_case("V")
+                            && hk45.state == 0
+                        {
+                            hk45.key_name.clear();
+                        }
+                        if let Some(hk) = cfg.hotkeys.iter_mut().find(|h| h.action_id == act_id) {
+                            hk.key_name = norm_key;
+                            hk.state = norm_st;
+                        }
+                    }
                 }
                 "LANGUAGE" => {
                     if key.eq_ignore_ascii_case("LANGUAGE")
