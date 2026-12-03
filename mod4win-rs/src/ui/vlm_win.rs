@@ -195,8 +195,12 @@ impl VlmState {
     /// (`allow_intro == true`, i.e. neither playing nor paused)!
     pub fn on_window_opened(&mut self, mod_playing: bool, allow_intro: bool) {
         self.ensure_initialized();
-        if self.jaguar_vm.is_none() {
-            self.jaguar_vm = JaguarVm::try_discover();
+        // Also re-scan if the user initially opened VLM with only `jagcd.rom` and later
+        // dropped `[BIOS]_Atari_Jaguar_(World).j64` / `jagbios.bin` into the ROM folder!
+        if self.jaguar_vm.as_ref().is_none_or(|vm| !vm.has_bios())
+            && let Some(fresh) = JaguarVm::try_discover()
+        {
+            self.jaguar_vm = Some(fresh);
         }
         self.last_step_instant = Some(Instant::now());
         self.accum_ns = 0;

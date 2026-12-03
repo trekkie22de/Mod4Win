@@ -144,14 +144,18 @@ impl JaguarRomSet {
         None
     }
 
-    /// Validates and normalizes a 128 KB Atari Jaguar console boot ROM (`jagbios.bin` / `jagboot.rom`),
-    /// supporting both big-endian (`$00E00008` reset PC) and 16-bit word-swapped dumps.
+    /// Validates and normalizes a 128 KB Atari Jaguar console boot ROM (`jagbios.bin` / `jagboot.rom` /
+    /// `[BIOS] Atari Jaguar (World).j64`), supporting both big-endian (`SSP = $00000000`, `PC = $00E00008`)
+    /// and 16-bit word-swapped dumps.
     pub fn normalize_jagbios_bytes(raw: &[u8]) -> Option<Vec<u8>> {
         if raw.len() != BIOS_ROM_SIZE {
             return None;
         }
+        // Note: Genuine Atari Jaguar boot ROM (`[BIOS] Atari Jaguar (World).j64`) has initial
+        // SSP = `$00000000` at `$E00000` because DRAM (`MEMCON1` at `$F00000`) is initialized
+        // in code at `$E00008` before loading `SP = #$00004000` at `$E0002E`.
         let valid_vectors = |ssp: u32, pc: u32| -> bool {
-            (0x0000_0400..=0x0020_0000).contains(&ssp)
+            ssp <= 0x0020_0000
                 && (ssp & 1) == 0
                 && (0x00E0_0000..0x00E2_0000).contains(&pc)
                 && (pc & 1) == 0
@@ -171,6 +175,14 @@ impl JaguarRomSet {
             return Some(out);
         }
         None
+    }
+
+    #[inline]
+    fn is_series_k_bios(norm_bios: &[u8]) -> bool {
+        norm_bios.len() == BIOS_ROM_SIZE
+            && norm_bios[0x100..0x240]
+                .windows(4)
+                .any(|w| w == [0x00, 0xF0, 0x32, 0xEC])
     }
 
     fn is_rom_candidate_ext(path: &Path) -> bool {
@@ -230,10 +242,14 @@ impl JaguarRomSet {
                 let Ok(bytes) = fs::read(&path) else {
                     continue;
                 };
-                if found_bios.is_none()
+                if found_bios
+                    .as_ref()
+                    .is_none_or(|b| !Self::is_series_k_bios(b))
                     && let Some(bios) = Self::normalize_jagbios_bytes(&bytes)
                 {
-                    found_bios = Some(bios);
+                    if found_bios.is_none() || Self::is_series_k_bios(&bios) {
+                        found_bios = Some(bios);
+                    }
                     continue;
                 }
                 if found_vlm.is_none()
@@ -241,11 +257,19 @@ impl JaguarRomSet {
                 {
                     found_vlm = Some(vlm);
                 }
-                if found_vlm.is_some() && found_bios.is_some() {
+                if found_vlm.is_some()
+                    && found_bios
+                        .as_ref()
+                        .is_some_and(|b| Self::is_series_k_bios(b))
+                {
                     break;
                 }
             }
-            if found_vlm.is_some() && found_bios.is_some() {
+            if found_vlm.is_some()
+                && found_bios
+                    .as_ref()
+                    .is_some_and(|b| Self::is_series_k_bios(b))
+            {
                 break;
             }
         }
@@ -1585,11 +1609,49 @@ mod tests {
     }
 
     #[test]
+    fn verify_nointro_j64_bios_header_and_wordswap_normalization() {
+        // Exact 8-byte reset vector of `[BIOS] Atari Jaguar (World).j64` (`SSP = $00000000`, `PC = $00E00008`)
+        let mut fake_bios = vec![0u8; BIOS_ROM_SIZE];
+        fake_bios[0..8].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0xE0, 0x00, 0x08]);
+        fake_bios[0x188..0x18C].copy_from_slice(&[0x00, 0xF0, 0x32, 0xEC]);
+
+        let norm_be = JaguarRomSet::normalize_jagbios_bytes(&fake_bios)
+            .expect("No-Intro `[BIOS] Atari Jaguar (World).j64` with SSP=0 must be accepted");
+        assert_eq!(&norm_be[0..8], &[0x00, 0x00, 0x00, 0x00, 0x00, 0xE0, 0x00, 0x08]);
+        assert!(JaguarRomSet::is_series_k_bios(&norm_be));
+
+        // 16-bit word-swapped dump must normalize to identical big-endian bytes
+        let mut swapped = fake_bios.clone();
+        for pair in swapped.as_chunks_mut::<2>().0 {
+            pair.swap(0, 1);
+        }
+        let norm_ws = JaguarRomSet::normalize_jagbios_bytes(&swapped)
+            .expect("Word-swapped Jaguar BIOS must normalize cleanly");
+        assert_eq!(norm_ws, norm_be);
+    }
+
+    #[test]
     fn verify_jagbios_intro_video_audio_and_handoff() {
+        let any_128k_on_disk = JaguarRomSet::candidate_dirs().into_iter().any(|dir| {
+            std::fs::read_dir(dir).ok().is_some_and(|entries| {
+                entries.flatten().any(|e| {
+                    let p = e.path();
+                    p.is_file()
+                        && JaguarRomSet::is_rom_candidate_ext(&p)
+                        && e.metadata().is_ok_and(|m| m.len() == BIOS_ROM_SIZE as u64)
+                })
+            })
+        });
         let Some(mut vm) = JaguarVm::try_discover() else {
             // Clean CI / fresh checkout without external BYOR ROMs: skip gracefully
             return;
         };
+        if any_128k_on_disk {
+            assert!(
+                vm.has_bios(),
+                "128 KB Jaguar BIOS found on disk, so vm.has_bios() must be true!"
+            );
+        }
         if !vm.has_bios() {
             return;
         }
