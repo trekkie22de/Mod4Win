@@ -40,7 +40,8 @@ impl Mod4WinApp {
             WindowKind::About
             | WindowKind::HelpViewer
             | WindowKind::FileMenu
-            | WindowKind::ConfirmDialog => "HauptDlg",
+            | WindowKind::ConfirmDialog
+            | WindowKind::Vlm => "HauptDlg",
         }
     }
 

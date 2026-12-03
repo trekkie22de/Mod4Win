@@ -968,6 +968,7 @@ impl Mod4WinApp {
                                     | WindowKind::Effects
                                     | WindowKind::QuickSelect
                                     | WindowKind::OpenDialog
+                                    | WindowKind::Vlm
                             );
                             if !is_dockable {
                                 return None;
@@ -1158,13 +1159,25 @@ impl Mod4WinApp {
             dw,
             dh,
             true,
-            "MOD4WIN 3.12",
+            "MOD4WIN 3.20",
             true,
             false,
         );
         if self.is_brand_pill_highlighted() {
             draw_modern_brand_pill(frame, dw, dh, true);
         }
+        // Kompakter Hi-Fi Titelleisten-Button `VLM` links neben den Fenster-Controls (x = dw-103..dw-66, y = 4..19)
+        draw_modern_hw_btn(
+            frame,
+            dw,
+            dh,
+            dw as i32 - 103,
+            4,
+            37,
+            15,
+            "VLM",
+            self.is_window_open(WindowKind::Vlm),
+        );
 
         // Banner-Text (Peak-Search / Modultitel / Dateiname / Status-Banner)
         let peak_disp = state.active_peak_search_display();
@@ -1864,6 +1877,9 @@ impl Mod4WinApp {
                     } else {
                         self.open_help_topic(event_loop, "HauptDlg");
                     }
+                    return;
+                } else if (w_i - 103..=w_i - 66).contains(&vx) {
+                    self.toggle_window(event_loop, WindowKind::Vlm);
                     return;
                 } else if (w_i - 61..=w_i - 45).contains(&vx) {
                     self.switch_mini_mode(event_loop, true);
@@ -4241,7 +4257,7 @@ impl Mod4WinApp {
         dh: u32,
         _state: &UiSharedState,
     ) {
-        draw_modern_window_shell(frame, dw, dh, false, "[5] About MOD4WIN 3.12", false, false);
+        draw_modern_window_shell(frame, dw, dh, false, "[5] About MOD4WIN 3.20", false, false);
 
         // Obere Box mit 2 animierten Lautsprecher-Konussen links/rechts + MOD 4 WIN Pill
         fill_rounded_rect_grad(
@@ -4279,7 +4295,7 @@ impl Mod4WinApp {
             [0x06, 0x1c, 0x24, 255],
         );
         stroke_rounded_rect(frame, dw, dh, 116, 52, 128, 22, 2, [0x00, 0xa2, 0xb8, 255]);
-        draw_modern_ui_text(frame, dw, dh, 146, 60, "MOD4WIN 3.12", COL_CYAN_BRAND);
+        draw_modern_ui_text(frame, dw, dh, 146, 60, "MOD4WIN 3.20", COL_CYAN_BRAND);
         draw_modern_ui_text(
             frame,
             dw,

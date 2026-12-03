@@ -648,6 +648,9 @@ impl Mod4WinApp {
             44 => {
                 self.cycle_skin_live();
             }
+            45 => {
+                self.toggle_window(event_loop, WindowKind::Vlm);
+            }
             _ => return false,
         }
         true
@@ -1431,6 +1434,104 @@ impl Mod4WinApp {
                 self.close_window(WindowKind::EffectsHelp);
             }
             return;
+        }
+
+        // 0e5. Wenn das VLM-Fenster den Fokus hat: direkte Jaguar-Keypad-/Steuertasten
+        if self.active_window_kind == WindowKind::Vlm && self.kind_to_id.contains_key(&WindowKind::Vlm) {
+            let vlm_win = self
+                .kind_to_id
+                .get(&WindowKind::Vlm)
+                .and_then(|wid| self.windows.get(wid))
+                .map(|s| std::sync::Arc::clone(&s.window));
+            if is_esc_key {
+                self.mark_escape_consumed();
+                if !event.repeat {
+                    if self.vlm_state.fullscreen {
+                        if let Some(ref w) = vlm_win {
+                            self.toggle_vlm_fullscreen(w);
+                        }
+                    } else {
+                        self.close_window(WindowKind::Vlm);
+                    }
+                }
+                return;
+            }
+            if !event.repeat {
+                let alt_down = self.modifiers.state().alt_key();
+                let ctrl_down = self.modifiers.state().control_key();
+                if alt_down && matches!(&event.logical_key, Key::Named(NamedKey::Enter)) {
+                    if let Some(ref w) = vlm_win {
+                        self.toggle_vlm_fullscreen(w);
+                    }
+                    return;
+                }
+                if !alt_down && !ctrl_down {
+                    match &event.logical_key {
+                        Key::Named(NamedKey::ArrowLeft) => {
+                            if self.vlm_state.is_editing() {
+                                self.vlm_state
+                                    .pulse_button(super::jaguar::jerry::JagButton::Left, 3);
+                            } else {
+                                self.vlm_state.auto_cycle = false;
+                                self.vlm_state.step_preset(-1);
+                            }
+                            return;
+                        }
+                        Key::Named(NamedKey::ArrowRight) => {
+                            if self.vlm_state.is_editing() {
+                                self.vlm_state
+                                    .pulse_button(super::jaguar::jerry::JagButton::Right, 3);
+                            } else {
+                                self.vlm_state.auto_cycle = false;
+                                self.vlm_state.step_preset(1);
+                            }
+                            return;
+                        }
+                        Key::Named(NamedKey::ArrowUp) => {
+                            if self.vlm_state.is_editing() {
+                                self.vlm_state
+                                    .pulse_button(super::jaguar::jerry::JagButton::Up, 3);
+                            } else {
+                                self.vlm_state.auto_cycle = false;
+                                self.vlm_state.step_preset(-9);
+                            }
+                            return;
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            if self.vlm_state.is_editing() {
+                                self.vlm_state
+                                    .pulse_button(super::jaguar::jerry::JagButton::Down, 3);
+                            } else {
+                                self.vlm_state.auto_cycle = false;
+                                self.vlm_state.step_preset(9);
+                            }
+                            return;
+                        }
+                        Key::Named(NamedKey::Space) => {
+                            self.vlm_state
+                                .pulse_button(super::jaguar::jerry::JagButton::C, 4);
+                            return;
+                        }
+                        Key::Named(NamedKey::Tab) => {
+                            self.vlm_state
+                                .pulse_button(super::jaguar::jerry::JagButton::Pause, 4);
+                            self.vlm_state.touch_osd();
+                            return;
+                        }
+                        Key::Character(ch) => {
+                            let cu = ch.chars().next().unwrap_or('\0').to_ascii_uppercase();
+                            if cu == 'V' {
+                                self.close_window(WindowKind::Vlm);
+                                return;
+                            }
+                            if self.handle_vlm_char_or_key(cu, vlm_win.as_ref()) {
+                                return;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
 
         // Wenn im Open-Dialog gerade der .MOL-Dateiname oder die Wildcard-Auswahl-Maske getippt wird:
@@ -2581,6 +2682,9 @@ impl Mod4WinApp {
                     }
                     'G' => {
                         let _ = self.execute_hotkey_event(event_loop, 44);
+                    }
+                    'V' => {
+                        let _ = self.execute_hotkey_event(event_loop, 45);
                     }
                     _ => {}
                 }

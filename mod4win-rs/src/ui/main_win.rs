@@ -50,7 +50,7 @@ impl Mod4WinApp {
         } else if !state.filename.is_empty() {
             state.filename.as_str()
         } else {
-            "MOD4WIN 3.12"
+            "MOD4WIN 3.20"
         };
         let scroll_ms = state.main_title_scroll_elapsed_ms();
         draw_bmp_text_16x20_marquee(
@@ -420,7 +420,7 @@ impl Mod4WinApp {
             dh,
             22,
             4,
-            self.locale.tr_or("win", "main_title", "MOD4WIN 3.12"),
+            self.locale.tr_or("win", "main_title", "MOD4WIN 3.20"),
             [48, 56, 68, 255],
         );
 
@@ -479,6 +479,41 @@ impl Mod4WinApp {
         self.assets
             .sysbuttons_w95
             .blit_rect_to(64, close_sy, 16, 14, frame, dw, dh, 521, 2);
+
+        // Klassischer 34×14 Titelleisten-Button `VLM` links neben `Mixer` (x=343..376, y=2..15)
+        {
+            let vlm_open = self.is_window_open(WindowKind::Vlm);
+            let bx = 343i32;
+            let by = 2i32;
+            fill_rect(
+                frame,
+                dw,
+                dh,
+                bx,
+                by,
+                34,
+                14,
+                if vlm_open {
+                    [168, 178, 192, 255]
+                } else {
+                    [192, 192, 192, 255]
+                },
+            );
+            draw_frame_3d_1px(frame, dw, dh, bx, by, 34, 14, vlm_open);
+            super::vlm_win::draw_vlm_osd_text(
+                frame,
+                dw,
+                dh,
+                bx + 9,
+                by + 4,
+                "VLM",
+                if vlm_open {
+                    [0, 56, 148, 255]
+                } else {
+                    [0, 0, 0, 255]
+                },
+            );
+        }
 
         // 2.40-Button-Layout (7x 50x25 Transport-Buttons bei y=102, 2x4 34x19 rechts)
         draw_bmp_button_3state(
@@ -960,12 +995,12 @@ impl Mod4WinApp {
         // Titelleisten-Buttons im Mini-Status (`HandleSwName` in `mod4win.pas:2496`: zeigt den Namen des laufenden Moduls!)
         let mini_caption = if state.show_filename && !state.filename.is_empty() {
             state.filename.as_str()
-        } else if !state.title.trim().is_empty() && state.title.trim() != "MOD4WIN 3.12" {
+        } else if !state.title.trim().is_empty() && state.title.trim() != "MOD4WIN 3.20" {
             state.title.trim()
         } else if !state.filename.is_empty() {
             state.filename.as_str()
         } else {
-            self.locale.tr_or("win", "main_title", "MOD4WIN 3.12")
+            self.locale.tr_or("win", "main_title", "MOD4WIN 3.20")
         };
         let mini_caption_disp: String = mini_caption.chars().take(28).collect();
         for y in 1..18 {
@@ -1112,7 +1147,7 @@ impl Mod4WinApp {
             dh,
             22,
             4,
-            self.locale.tr_or("win", "about_title", "MOD4WIN 3.12 About"),
+            self.locale.tr_or("win", "about_title", "MOD4WIN 3.20 About"),
             [48, 56, 68, 255],
         );
         self.assets
@@ -1161,7 +1196,7 @@ impl Mod4WinApp {
 
         // Vertikale Credit-Laufschrift (`laufschrift` in `ABOUT.PAS`, `x_abscr=118, y_abscr=38, dx_abscr=308, dy_abscr=40`)
         let credits: [&str; 19] = [
-            "MOD4WIN 3.12",
+            "MOD4WIN 3.20",
             "(c) 1993-96 by Kay Bruns",
             "",
             self.locale.tr_or("about", "prog_dsp", "Programming, DSP & Design:"),
@@ -1472,6 +1507,9 @@ impl Mod4WinApp {
                 } else {
                     self.sys_menu_open = !self.sys_menu_open;
                 }
+                return;
+            } else if (343..=376).contains(&vx) {
+                self.toggle_window(event_loop, WindowKind::Vlm);
                 return;
             } else if (379..=412).contains(&vx) {
                 self.pressed_btn = Some(PressedButton::Mixer);

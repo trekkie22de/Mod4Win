@@ -1,7 +1,7 @@
 //! Kern-Fensterverwaltung, Event-Loop (`ApplicationHandler`) und `UiSharedState`
 //! der MOD4WIN 2.40 Beta Multi-Window-Oberflaeche.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -220,6 +220,7 @@ pub enum WindowKind {
     HelpViewer,
     FileMenu,
     ConfirmDialog,
+    Vlm,
 }
 
 #[cfg(feature = "retro-win32")]
@@ -318,6 +319,17 @@ pub struct UiSharedState {
     /// Echt gemessener Stereo-Ausgangspegel `(L, R)` (`0..=64`) direkt aus dem gemischten PCM-Ausgabepuffer
     /// (berücksichtigt Mono/Stereo/Surround, Panning, Kanal-Mutes und PreAmp exakt so, wie es zu hören ist).
     pub output_vu_lr: (u8, u8),
+    /// Lock-geschützter Post-Mixer-Stereo-Ringpuffer (`1024` Frames) für die Virtual Light Machine (`VLM-1`).
+    pub vlm_pcm_ring: Vec<(i16, i16)>,
+    pub vlm_pcm_write_pos: usize,
+    /// Ist das VLM-1-Fenster aktuell geöffnet?
+    pub vlm_open: bool,
+    /// Aktive Hardware-Samplerate des Live-Audio-Ausgabegeräts (z. B. `44100` oder `48000` Hz).
+    pub live_output_sample_rate: u32,
+    /// Kontinuierlicher `44.1 kHz` Post-Mixer-Stereo-PCM-Stream für `Jerry` I2S (`ians.s` 64-Bin-FFT).
+    pub vlm_rx_pcm: VecDeque<(i16, i16)>,
+    /// Resampelter `Jerry`-Startup-Sound des Jaguar-BIOS-Intros (wird NUR abgespielt, wenn kein MOD läuft!).
+    pub vlm_intro_tx_pcm: VecDeque<(i16, i16)>,
     pub channel_notes: [u8; 32],
     pub channel_insts: [u8; 32],
     pub channel_effects: [u16; 32],
@@ -443,6 +455,12 @@ impl UiSharedState {
             pending_load_file: None,
             channel_vols: [(0, 0); 32],
             output_vu_lr: (0, 0),
+            vlm_pcm_ring: vec![(0, 0); super::vlm_win::VLM_PCM_RING_LEN],
+            vlm_pcm_write_pos: 0,
+            vlm_open: false,
+            live_output_sample_rate: 44_100,
+            vlm_rx_pcm: VecDeque::with_capacity(4096),
+            vlm_intro_tx_pcm: VecDeque::with_capacity(8192),
             channel_notes: [0; 32],
             channel_insts: [0; 32],
             channel_effects: [0xFF00; 32],
@@ -518,6 +536,13 @@ impl UiSharedState {
         }
         let mut peak_l = 0u32;
         let mut peak_r = 0u32;
+        let ring_len = self.vlm_pcm_ring.len();
+        if ring_len > 0 {
+            for &(l, r) in frames {
+                self.vlm_pcm_ring[self.vlm_pcm_write_pos % ring_len] = (l, r);
+                self.vlm_pcm_write_pos = self.vlm_pcm_write_pos.wrapping_add(1);
+            }
+        }
         for &(l, r) in frames {
             let al = (l as i32).unsigned_abs();
             let ar = (r as i32).unsigned_abs();
@@ -556,6 +581,20 @@ impl UiSharedState {
             self.output_vu_lr.1.saturating_sub(3).max(target_r)
         };
         self.output_vu_lr = (next_l, next_r);
+    }
+
+    /// Liest die jüngsten `256` Stereo-Frames aus dem Post-Mixer-Ringpuffer für die VLM-1.
+    pub fn snapshot_vlm_pcm_window(&self) -> [(i16, i16); 256] {
+        let mut out = [(0i16, 0i16); 256];
+        let ring_len = self.vlm_pcm_ring.len();
+        if ring_len == 0 {
+            return out;
+        }
+        let start = self.vlm_pcm_write_pos.wrapping_sub(256);
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self.vlm_pcm_ring[start.wrapping_add(i) % ring_len];
+        }
+        out
     }
 
     /// Setzt eine kurze Banner-Nachricht (für ~2.2 Sekunden) in der Haupt-Anzeige `Main_Info`.
@@ -2083,6 +2122,7 @@ pub struct Mod4WinApp {
     pub(crate) last_redraw_poll: Instant,
     pub(crate) ini_save_dirty: bool,
     pub(crate) render_scratch_buf: Vec<u8>,
+    pub(crate) vlm_state: super::vlm_win::VlmState,
 }
 
 impl Mod4WinApp {
@@ -2195,6 +2235,7 @@ impl Mod4WinApp {
             last_redraw_poll: now,
             ini_save_dirty: false,
             render_scratch_buf: Vec::with_capacity(580 * 505 * 4),
+            vlm_state: super::vlm_win::VlmState::new(),
         }
     }
 
@@ -2224,6 +2265,7 @@ impl Mod4WinApp {
             WindowKind::HelpViewer => "HELP",
             WindowKind::FileMenu => "FILE_MENU",
             WindowKind::ConfirmDialog => "CONFIRM_DIALOG",
+            WindowKind::Vlm => "VLM",
         }
     }
 
@@ -2238,13 +2280,14 @@ impl Mod4WinApp {
             "OPEN_DIALOG" => Some(WindowKind::OpenDialog),
             "SETUP" => Some(WindowKind::SetupDialog),
             "HELP" => Some(WindowKind::HelpViewer),
+            "VLM" => Some(WindowKind::Vlm),
             _ => None,
         }
     }
 
     /// Sammelt alle aktuell geöffneten persistenten Unterfenster für `OpenWindows=` in `MOD4WIN.INI`.
     pub(crate) fn collect_open_window_keys(&self) -> Vec<String> {
-        const PERSISTENT_KINDS: [WindowKind; 8] = [
+        const PERSISTENT_KINDS: [WindowKind; 9] = [
             WindowKind::ModuleInfo,
             WindowKind::InstrumentInfo,
             WindowKind::Effects,
@@ -2253,6 +2296,7 @@ impl Mod4WinApp {
             WindowKind::OpenDialog,
             WindowKind::SetupDialog,
             WindowKind::HelpViewer,
+            WindowKind::Vlm,
         ];
         let mut keys = Vec::new();
         for kind in PERSISTENT_KINDS {
@@ -2499,6 +2543,12 @@ impl Mod4WinApp {
                 WindowKind::About => {
                     return (MODERN_ABOUT_W, MODERN_ABOUT_H);
                 }
+                WindowKind::Vlm => {
+                    return (
+                        super::vlm_win::VLM_MODERN_WIN_W,
+                        super::vlm_win::VLM_MODERN_WIN_H,
+                    );
+                }
                 _ => {}
             }
         }
@@ -2541,6 +2591,10 @@ impl Mod4WinApp {
             WindowKind::HelpViewer => (HELP_WINDOW_WIDTH, HELP_WINDOW_HEIGHT),
             WindowKind::FileMenu => (212, 68),
             WindowKind::ConfirmDialog => (398, 124),
+            WindowKind::Vlm => (
+                super::vlm_win::VLM_CLASSIC_WIN_W,
+                super::vlm_win::VLM_CLASSIC_WIN_H,
+            ),
         }
     }
 
@@ -2561,7 +2615,7 @@ impl Mod4WinApp {
                             self.locale.tr_or("win", "mini_title", "MOD4WIN Mini-Status").to_string(),
                         );
                     } else {
-                        return (w, h, "MOD4WIN 3.12".to_string());
+                        return (w, h, "MOD4WIN 3.20".to_string());
                     }
                 }
                 WindowKind::ModuleInfo | WindowKind::InstrumentInfo => {
@@ -2578,7 +2632,7 @@ impl Mod4WinApp {
                     return (w, h, "[13] MOD4WIN Setup".to_string());
                 }
                 WindowKind::About => {
-                    return (w, h, "[5] About MOD4WIN 3.12".to_string());
+                    return (w, h, "[5] About MOD4WIN 3.20".to_string());
                 }
                 _ => {}
             }
@@ -2595,14 +2649,14 @@ impl Mod4WinApp {
                     (
                         w,
                         h,
-                        self.locale.tr_or("win", "main_title", "MOD4WIN 3.12").to_string(),
+                        self.locale.tr_or("win", "main_title", "MOD4WIN 3.20").to_string(),
                     )
                 }
             }
             WindowKind::ModuleInfo => (
                 w,
                 h,
-                self.locale.tr_or("win", "info_title", "MOD4WIN 3.12 Module Info").to_string(),
+                self.locale.tr_or("win", "info_title", "MOD4WIN 3.20 Module Info").to_string(),
             ),
             WindowKind::InstrumentInfo => (
                 w,
@@ -2632,7 +2686,7 @@ impl Mod4WinApp {
             WindowKind::SetupDialog => (
                 w,
                 h,
-                self.locale.tr_or("win", "setup_title", "MOD4WIN 3.12 Setup").to_string(),
+                self.locale.tr_or("win", "setup_title", "MOD4WIN 3.20 Setup").to_string(),
             ),
             WindowKind::WavAskDialog => (
                 w,
@@ -2666,7 +2720,7 @@ impl Mod4WinApp {
             WindowKind::About => (
                 w,
                 h,
-                self.locale.tr_or("win", "about_title", "MOD4WIN 3.12 About").to_string(),
+                self.locale.tr_or("win", "about_title", "MOD4WIN 3.20 About").to_string(),
             ),
             WindowKind::HelpViewer => (
                 w,
@@ -2675,6 +2729,13 @@ impl Mod4WinApp {
             ),
             WindowKind::FileMenu => (w, h, "MOD4WIN File".to_string()),
             WindowKind::ConfirmDialog => (w, h, "MOD4WIN".to_string()),
+            WindowKind::Vlm => (
+                w,
+                h,
+                self.locale
+                    .tr_or("win", "vlm_title", "MOD4WIN - Virtual Light Machine (VLM-1)")
+                    .to_string(),
+            ),
         }
     }
 
@@ -3077,6 +3138,17 @@ impl Mod4WinApp {
         {
             st.info_scroll_epoch = Instant::now();
         }
+        if kind == WindowKind::Vlm {
+            let mod_playing = if let Ok(mut st) = self.shared_state.lock() {
+                st.vlm_open = true;
+                st.vlm_rx_pcm.clear();
+                st.vlm_intro_tx_pcm.clear();
+                st.is_playing && !st.is_paused
+            } else {
+                false
+            };
+            self.vlm_state.on_window_opened(mod_playing);
+        }
         let state = self.shared_state.lock().unwrap().clone();
         if kind == WindowKind::OpenDialog {
             if self.is_modern_skin(&state) {
@@ -3418,6 +3490,12 @@ impl Mod4WinApp {
             match kind {
                 WindowKind::ModuleInfo => state.show_info = false,
                 WindowKind::Effects => state.show_effects = false,
+                WindowKind::Vlm => {
+                    self.vlm_state.fullscreen = false;
+                    state.vlm_open = false;
+                    state.vlm_rx_pcm.clear();
+                    state.vlm_intro_tx_pcm.clear();
+                }
                 WindowKind::SetupDialog => {
                     self.setup_edit_focus = SetupEditFocus::None;
                     if self.setup_paused_playback {
@@ -3794,6 +3872,7 @@ impl Mod4WinApp {
             }
             WindowKind::FileMenu => self.render_file_popup_menu_window(frame, dw, dh),
             WindowKind::ConfirmDialog => self.render_confirm_dialog_window(frame, dw, dh, state),
+            WindowKind::Vlm => self.render_vlm_window(frame, dw, dh, state),
         }
     }
 
@@ -3813,6 +3892,24 @@ impl Mod4WinApp {
     ) {
         if !matches!(kind, WindowKind::HelpViewer | WindowKind::FileMenu | WindowKind::ConfirmDialog) {
             self.active_window_kind = kind;
+        }
+        if kind == WindowKind::Vlm && matches!(button, MouseButton::Left | MouseButton::Right) {
+            let (dw, dh) = {
+                let st = self.shared_state.lock().unwrap();
+                let (w, h, _) = self.window_dimensions(WindowKind::Vlm, &st);
+                (w, h)
+            };
+            self.handle_vlm_click(
+                event_loop,
+                vx,
+                vy,
+                dw,
+                dh,
+                button,
+                is_double_click,
+                window,
+            );
+            return;
         }
         if kind != WindowKind::FileMenu && kind != WindowKind::Main && self.file_menu_open {
             self.file_menu_open = false;
@@ -4146,6 +4243,7 @@ impl Mod4WinApp {
             WindowKind::ConfirmDialog => {
                 self.handle_confirm_dialog_click(vx, vy, window);
             }
+            WindowKind::Vlm => {}
         }
     }
 }
@@ -4178,7 +4276,10 @@ impl ApplicationHandler for Mod4WinApp {
                     // Nur nicht-modale Begleitfenster (`ModuleInfo`, `Effects`, `QuickSelect`) beim Start wiederherstellen
                     if !matches!(
                         kind,
-                        WindowKind::ModuleInfo | WindowKind::Effects | WindowKind::QuickSelect
+                        WindowKind::ModuleInfo
+                            | WindowKind::Effects
+                            | WindowKind::QuickSelect
+                            | WindowKind::Vlm
                     ) {
                         continue;
                     }
@@ -4186,7 +4287,10 @@ impl ApplicationHandler for Mod4WinApp {
                     // Im Classic Skin sind `QuickSelect` und `OpenDialog` modal und dürfen beim Start nicht ungefragt alles blockieren!
                     if !matches!(
                         kind,
-                        WindowKind::ModuleInfo | WindowKind::InstrumentInfo | WindowKind::Effects
+                        WindowKind::ModuleInfo
+                            | WindowKind::InstrumentInfo
+                            | WindowKind::Effects
+                            | WindowKind::Vlm
                     ) {
                         continue;
                     }
@@ -4880,6 +4984,9 @@ impl ApplicationHandler for Mod4WinApp {
                         } else if lines < 0 {
                             self.info_inst_offset = self.info_inst_offset.saturating_sub(31);
                         }
+                    } else if kind == WindowKind::Vlm {
+                        self.vlm_state.auto_cycle = false;
+                        self.vlm_state.step_preset(if lines > 0 { 1 } else { -1 });
                     }
                 }
             }
@@ -4984,6 +5091,7 @@ impl ApplicationHandler for Mod4WinApp {
         let frame_interval = std::time::Duration::from_millis(16);
         if self.last_redraw_poll.elapsed() >= frame_interval {
             self.last_redraw_poll = Instant::now();
+            self.step_vlm_if_open();
             for surf in self.windows.values() {
                 surf.window.request_redraw();
             }
@@ -5068,6 +5176,7 @@ mod tests {
             WindowKind::ArchiveSetup,
             WindowKind::About,
             WindowKind::HelpViewer,
+            WindowKind::Vlm,
         ] {
             let (w, h, _) = app.window_dimensions(kind, &st);
             let mut buf = vec![0u8; (w * h * 4) as usize];
@@ -5095,6 +5204,7 @@ mod tests {
             WindowKind::OpenDialog,
             WindowKind::SetupDialog,
             WindowKind::About,
+            WindowKind::Vlm,
         ] {
             let (mw, mh, _) = app.window_dimensions(kind, &st_mod);
             let mut mbuf = vec![0u8; (mw * mh * 4) as usize];

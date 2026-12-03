@@ -232,6 +232,14 @@ pub struct LiveAudioProcessor {
     pub stutter_tick: u32,
     /// Empfänger für asynchron auf einem Hintergrund-Thread geladene Module (`A-K1` / `A-P1`).
     pub pending_load_rx: Option<std::sync::mpsc::Receiver<Result<ReadyLoadedModule, String>>>,
+    /// Ist das VLM-1-Fenster geöffnet?
+    pub vlm_open: bool,
+    /// Lokaler `44.1 kHz`-Staging-Puffer für `Jerry` I2S (`LRXD`/`RRXD`).
+    pub vlm_rx_staging: VecDeque<(i16, i16)>,
+    /// Bresenham-Phasenakkumulator für `cpal_sample_rate -> 44100 Hz`.
+    pub vlm_rx_phase: u64,
+    /// Warteschlange für den originalen Atari-Jaguar-Startup-Intro-Sound (nur aktiv wenn kein MOD läuft!).
+    pub vlm_intro_tx_queue: VecDeque<(i16, i16)>,
 }
 
 impl LiveAudioProcessor {
@@ -254,6 +262,10 @@ impl LiveAudioProcessor {
             dma_pos: 0,
             stutter_tick: 0,
             pending_load_rx: None,
+            vlm_open: false,
+            vlm_rx_staging: VecDeque::with_capacity(4096),
+            vlm_rx_phase: 0,
+            vlm_intro_tx_queue: VecDeque::with_capacity(8192),
         }
     }
 
@@ -452,6 +464,11 @@ impl LiveAudioProcessor {
                     self.last_out_r = r;
                     *out_l = l;
                     *out_r = r;
+                } else if let Some((il, ir)) = self.vlm_intro_tx_queue.pop_front() {
+                    self.last_out_l = il;
+                    self.last_out_r = ir;
+                    *out_l = il;
+                    *out_r = ir;
                 } else {
                     self.last_out_l = 0;
                     self.last_out_r = 0;
@@ -460,6 +477,11 @@ impl LiveAudioProcessor {
                 }
             }
             return;
+        }
+
+        // Sobald ein MOD aktiv spielt, wird eventueller Jaguar-Startup-Intro-Ton sofort verworfen
+        if !self.vlm_intro_tx_queue.is_empty() {
+            self.vlm_intro_tx_queue.clear();
         }
 
         // Übergang von Stop/Pause -> Play: kurze ~1.5 ms Anti-Click-Fade-In-Rampe starten
@@ -563,6 +585,17 @@ impl LiveAudioProcessor {
             self.last_out_r = final_r;
             self.dma_ring[self.dma_pos % ring_len] = (final_l, final_r);
             self.dma_pos = (self.dma_pos + 1) % ring_len;
+
+            if self.vlm_open {
+                self.vlm_rx_phase += 44_100;
+                while self.vlm_rx_phase >= out_rate {
+                    self.vlm_rx_phase -= out_rate;
+                    if self.vlm_rx_staging.len() >= 8192 {
+                        self.vlm_rx_staging.pop_front();
+                    }
+                    self.vlm_rx_staging.push_back((final_l, final_r));
+                }
+            }
         }
     }
 }
@@ -884,6 +917,33 @@ pub fn handle_audio_cycle_and_sync(
     finished_clone: &Arc<AtomicBool>,
 ) {
     sync_ui_commands(ui, seq, live_proc, pending_settings);
+
+    ui.live_output_sample_rate = live_proc.cpal_sample_rate;
+    live_proc.vlm_open = ui.vlm_open;
+    if ui.vlm_open {
+        while let Some(pair) = live_proc.vlm_rx_staging.pop_front() {
+            if ui.vlm_rx_pcm.len() >= 8192 {
+                ui.vlm_rx_pcm.pop_front();
+            }
+            ui.vlm_rx_pcm.push_back(pair);
+        }
+        if ui.is_playing && !ui.is_paused {
+            ui.vlm_intro_tx_pcm.clear();
+            live_proc.vlm_intro_tx_queue.clear();
+        } else {
+            while let Some(pair) = ui.vlm_intro_tx_pcm.pop_front() {
+                if live_proc.vlm_intro_tx_queue.len() >= 32768 {
+                    live_proc.vlm_intro_tx_queue.pop_front();
+                }
+                live_proc.vlm_intro_tx_queue.push_back(pair);
+            }
+        }
+    } else {
+        live_proc.vlm_rx_staging.clear();
+        live_proc.vlm_intro_tx_queue.clear();
+        ui.vlm_rx_pcm.clear();
+        ui.vlm_intro_tx_pcm.clear();
+    }
 
     let intro_scan_expired = ui.is_playing
         && !ui.is_paused
@@ -1393,5 +1453,55 @@ mod tests {
         ui.apply_ini_to_sound_settings();
         assert!(ui.sound_settings.dehiss());
         assert!(!ui.dehiss_auto_disabled);
+    }
+
+    #[test]
+    fn test_vlm_intro_audio_when_stopped_and_cutover_to_rx_on_play() {
+        let module = create_test_sine_module(false);
+        let settings = SoundSettings::default();
+        let mut seq = Sequencer::new(module, settings);
+        let mut proc = LiveAudioProcessor::new(48000);
+        proc.vlm_open = true;
+        proc.vlm_intro_tx_queue.push_back((1234, -1234));
+        proc.vlm_intro_tx_queue.push_back((5678, -5678));
+
+        let muted = [false; 32];
+        let mut pending = None;
+        let mut out = vec![(0i16, 0i16); 4];
+
+        // 1. Stopped (`!is_playing && !is_paused`): Jaguar BIOS intro audio plays cleanly out of the audio stream
+        proc.fill_cpal_stereo_frames(
+            &mut seq,
+            &mut out,
+            false,
+            false,
+            false,
+            &muted,
+            &mut pending,
+        );
+        assert_eq!(out[0], (1234, -1234));
+        assert_eq!(out[1], (5678, -5678));
+        assert_eq!(out[2], (0, 0));
+        assert!(proc.vlm_rx_staging.is_empty());
+
+        // 2. Queue more intro audio, then start MOD playback (`is_playing = true`):
+        //    Remaining intro samples MUST be purged immediately and 44.1 kHz VLM RX samples MUST be staged!
+        proc.vlm_intro_tx_queue.push_back((9999, -9999));
+        let mut play_out = vec![(0i16, 0i16); 480];
+        proc.fill_cpal_stereo_frames(
+            &mut seq,
+            &mut play_out,
+            true,
+            false,
+            false,
+            &muted,
+            &mut pending,
+        );
+        assert!(
+            proc.vlm_intro_tx_queue.is_empty(),
+            "Jaguar intro audio queue must be purged immediately when MOD playback starts"
+        );
+        // 480 frames at 48 kHz -> exactly 441 frames at 44.1 kHz!
+        assert_eq!(proc.vlm_rx_staging.len(), 441);
     }
 }

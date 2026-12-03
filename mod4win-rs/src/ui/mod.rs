@@ -1,6 +1,7 @@
 pub mod app;
 pub mod archive_mol;
 pub mod assets;
+pub mod avs;
 pub mod batch_cli;
 pub mod bmp;
 pub mod cpu_sim;
@@ -12,6 +13,7 @@ pub mod hotkeys_dlg;
 pub mod i18n;
 pub mod info_win;
 pub mod ini_config;
+pub mod jaguar;
 pub mod live_audio;
 pub mod main_win;
 pub mod modern_skin;
@@ -19,6 +21,7 @@ pub mod open_dlg;
 pub mod setup_dlg;
 pub mod theme_modern;
 pub mod touch_gesture;
+pub mod vlm_win;
 pub mod widgets;
 pub mod winhelp;
 
