@@ -2182,6 +2182,8 @@ pub struct Mod4WinApp {
     pub(crate) last_redraw_poll: Instant,
     pub(crate) ini_save_dirty: bool,
     pub(crate) render_scratch_buf: Vec<u8>,
+    #[cfg(not(feature = "retro-win32"))]
+    pub(crate) present_ids_scratch: Vec<WindowId>,
     pub single_instance: Option<crate::single_instance::SingleInstanceGuard>,
     #[cfg(feature = "vlm")]
     pub(crate) vlm_state: super::vlm_win::VlmState,
@@ -2297,6 +2299,8 @@ impl Mod4WinApp {
             last_redraw_poll: now,
             ini_save_dirty: false,
             render_scratch_buf: Vec::with_capacity(580 * 505 * 4),
+            #[cfg(not(feature = "retro-win32"))]
+            present_ids_scratch: Vec::with_capacity(8),
             single_instance: None,
             #[cfg(feature = "vlm")]
             vlm_state: super::vlm_win::VlmState::from_ini(&initial_ini),
@@ -3086,6 +3090,43 @@ impl Mod4WinApp {
             && let Some(surf) = self.windows.get(&main_id) {
                 surf.window.request_redraw();
             }
+    }
+
+    /// Rendert den aktuellen Zustand eines offenen Fensters in dessen `Pixels`-Puffer und präsentiert ihn sofort.
+    pub(crate) fn render_and_present_window(&mut self, id: WindowId) {
+        let Some((kind, dw, dh)) = self.windows.get(&id).and_then(|s| {
+            #[cfg(not(feature = "retro-win32"))]
+            {
+                let inner = s.window.inner_size();
+                if s.window.is_minimized().unwrap_or(false)
+                    || inner.width == 0
+                    || inner.height == 0
+                {
+                    return None;
+                }
+            }
+            Some((s.kind, s.width, s.height))
+        }) else {
+            return;
+        };
+        if dw == 0 || dh == 0 {
+            return;
+        }
+        let needed_len = (dw * dh * 4) as usize;
+        let mut buf = std::mem::take(&mut self.render_scratch_buf);
+        buf.resize(needed_len, 0);
+        buf.fill(0);
+        {
+            let state = self.shared_state.lock().unwrap();
+            self.render_window(kind, &mut buf, dw, dh, &state);
+        }
+        if let Some(surf) = self.windows.get_mut(&id) {
+            let frame = surf.pixels.frame_mut();
+            let copy_len = frame.len().min(buf.len());
+            frame[..copy_len].copy_from_slice(&buf[..copy_len]);
+            let _ = surf.pixels.render();
+        }
+        self.render_scratch_buf = buf;
     }
 
     /// Entfernt den Playlist-Eintrag `orig_idx` und rückt den Auswahl-Cursor (`quick_select_cursor`)
@@ -5170,24 +5211,7 @@ impl ApplicationHandler for Mod4WinApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let Some((dw, dh)) = self.windows.get(&id).map(|s| (s.width, s.height)) else {
-                    return;
-                };
-                let needed_len = (dw * dh * 4) as usize;
-                let mut buf = std::mem::take(&mut self.render_scratch_buf);
-                buf.resize(needed_len, 0);
-                buf.fill(0);
-                {
-                    let state = self.shared_state.lock().unwrap();
-                    self.render_window(kind, &mut buf, dw, dh, &state);
-                }
-                if let Some(surf) = self.windows.get_mut(&id) {
-                    let frame = surf.pixels.frame_mut();
-                    let copy_len = frame.len().min(buf.len());
-                    frame[..copy_len].copy_from_slice(&buf[..copy_len]);
-                    let _ = surf.pixels.render();
-                }
-                self.render_scratch_buf = buf;
+                self.render_and_present_window(id);
             }
             #[allow(unreachable_patterns)]
             _ => {}
@@ -5286,19 +5310,41 @@ impl ApplicationHandler for Mod4WinApp {
             self.apply_skin_to_all_open_windows();
         }
 
-        // Garantierter 60-FPS-Redraw-Timer (16 ms) für ALLE offenen Fenster völlig unabhängig vom Fokus:
+        // Garantierter 60-FPS-Frame-Timer (16 ms) für ALLE offenen Fenster völlig unabhängig von Fokus & Win32-Z-Order:
+        // Wichtig: Unter `winit 0.30` bricht `dispatch_peeked_messages` unter Windows nach jedem einzelnen
+        // `WM_PAINT` (`interrupt_msg_dispatch = true`) ab, während Win32 `WM_PAINT` streng in Z-Order (`HWND_TOP`
+        // zuerst) zustellt. Würde hier lediglich `request_redraw()` auf allen Fenstern gerufen, verhungern
+        // tiefere/unfokussierte Fenster (wie das Jaguar-VLM), sobald `step_vlm + render(HWND_TOP) >= 16 ms` dauert.
+        // Deshalb präsentieren wir auf `modern-host` alle offenen `Pixels`-Swapchains direkt deterministisch.
         let frame_interval = std::time::Duration::from_millis(16);
-        if self.last_redraw_poll.elapsed() >= frame_interval {
-            self.last_redraw_poll = Instant::now();
+        let now = Instant::now();
+        if now.duration_since(self.last_redraw_poll) >= frame_interval {
+            if now.duration_since(self.last_redraw_poll) < frame_interval * 2 {
+                self.last_redraw_poll += frame_interval;
+            } else {
+                self.last_redraw_poll = now;
+            }
             #[cfg(feature = "vlm")]
             self.step_vlm_if_open();
+
+            #[cfg(feature = "retro-win32")]
             for surf in self.windows.values() {
                 surf.window.request_redraw();
             }
+            #[cfg(not(feature = "retro-win32"))]
+            {
+                let mut ids = std::mem::take(&mut self.present_ids_scratch);
+                ids.clear();
+                ids.extend(self.windows.keys().copied());
+                for &wid in &ids {
+                    self.render_and_present_window(wid);
+                }
+                self.present_ids_scratch = ids;
+            }
         }
-        event_loop.set_control_flow(super::winit::event_loop::ControlFlow::WaitUntil(
-            self.last_redraw_poll + frame_interval,
-        ));
+        let next_wake = (self.last_redraw_poll + frame_interval)
+            .max(Instant::now() + std::time::Duration::from_millis(1));
+        event_loop.set_control_flow(super::winit::event_loop::ControlFlow::WaitUntil(next_wake));
     }
 }
 
