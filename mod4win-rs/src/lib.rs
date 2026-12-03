@@ -23,6 +23,7 @@ pub const APP_OPEN_TITLE: &str = concat!("MOD4WIN ", env!("MOD4WIN_DISPLAY_VER")
 #[cfg(feature = "diff-suite")]
 pub mod diff_suite;
 pub mod engine;
+pub mod single_instance;
 pub mod ui;
 #[cfg(feature = "retro-win32")]
 pub mod win32s_shim;

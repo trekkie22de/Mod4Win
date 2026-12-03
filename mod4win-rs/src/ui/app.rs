@@ -1513,6 +1513,79 @@ impl UiSharedState {
         added
     }
 
+    /// Verarbeitet einen von einer zweiten MOD4WIN-Instanz per Single-Instance-IPC übergebenen Pfad.
+    /// Einzelne Moduldateien starten sofort, ohne eine vorhandene Ad-Hoc-Playlist zu überschreiben;
+    /// `.MOL`-Playlists oder Ordner übernehmen die Playlist wie gewohnt.
+    pub fn open_external_ipc_path(&mut self, path: &Path) -> bool {
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mol"))
+        {
+            let loaded_mol = Self::dedup_playlist_vec(super::archive_mol::load_mol_file(path));
+            if loaded_mol.is_empty() {
+                return false;
+            }
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                self.ini_config.last_playlist_dir = parent.to_string_lossy().into_owned();
+            }
+            self.playlist = loaded_mol;
+            self.playlist_idx = 0;
+            self.playing_track_detached = false;
+            self.rebuild_number_list();
+            if let Some(pos) = self.number_list.iter().position(|&i| i == 0) {
+                self.playlist_pos = pos;
+            }
+            if let Some(first) = self.playlist.first().cloned() {
+                self.pending_load_file = Some(first);
+                self.is_playing = true;
+                self.is_paused = false;
+            }
+            self.sync_runtime_to_ini();
+            return true;
+        }
+
+        let mut found = Vec::new();
+        Self::collect_tracker_files(path, &mut found);
+        let found = Self::dedup_playlist_vec(found);
+        if found.is_empty() {
+            return false;
+        }
+        if found.len() == 1 && !self.playlist.is_empty() {
+            let target = &found[0];
+            let target_key = Self::playlist_path_key(target);
+            if let Some(pos) = self
+                .playlist
+                .iter()
+                .position(|p| Self::playlist_path_key(p) == target_key)
+            {
+                self.playlist_idx = pos;
+                self.playing_track_detached = false;
+                if let Some(npos) = self.number_list.iter().position(|&i| i == pos) {
+                    self.playlist_pos = npos;
+                }
+            } else {
+                self.playing_track_detached = true;
+            }
+            self.pending_load_file = Some(target.clone());
+            self.is_playing = true;
+            self.is_paused = false;
+            self.sync_runtime_to_ini();
+            return true;
+        }
+
+        self.handle_dropped_paths(&[path.to_path_buf()], true);
+        if let Some(first) = self.playlist.get(self.playlist_idx).cloned() {
+            self.pending_load_file = Some(first);
+            self.is_playing = true;
+            self.is_paused = false;
+        }
+        self.sync_runtime_to_ini();
+        true
+    }
+
     /// Fügt per Drag-and-Drop oder `+ Add` übergebene Dateien/Ordner dedupliziert zur Playlist hinzu.
     pub fn handle_dropped_paths(&mut self, paths: &[PathBuf], replace_playlist: bool) {
         let mut found = Vec::with_capacity(paths.len());
@@ -1962,7 +2035,11 @@ fn detect_resize_direction_for_window(
         }
         return None;
     }
-    if kind != WindowKind::Main {
+    #[cfg(feature = "vlm")]
+    let is_vlm_resizable = kind == WindowKind::Vlm;
+    #[cfg(not(feature = "vlm"))]
+    let is_vlm_resizable = false;
+    if kind != WindowKind::Main && !is_vlm_resizable {
         return None;
     }
     #[cfg(any(feature = "retro-win32", target_arch = "x86"))]
@@ -2105,6 +2182,7 @@ pub struct Mod4WinApp {
     pub(crate) last_redraw_poll: Instant,
     pub(crate) ini_save_dirty: bool,
     pub(crate) render_scratch_buf: Vec<u8>,
+    pub single_instance: Option<crate::single_instance::SingleInstanceGuard>,
     #[cfg(feature = "vlm")]
     pub(crate) vlm_state: super::vlm_win::VlmState,
 }
@@ -2219,8 +2297,9 @@ impl Mod4WinApp {
             last_redraw_poll: now,
             ini_save_dirty: false,
             render_scratch_buf: Vec::with_capacity(580 * 505 * 4),
+            single_instance: None,
             #[cfg(feature = "vlm")]
-            vlm_state: super::vlm_win::VlmState::new(),
+            vlm_state: super::vlm_win::VlmState::from_ini(&initial_ini),
         }
     }
 
@@ -2544,6 +2623,9 @@ impl Mod4WinApp {
                             super::vlm_win::VLM_FULLSCREEN_H,
                         );
                     }
+                    if let Some((cw, ch)) = self.vlm_state.custom_size {
+                        return (cw, ch);
+                    }
                     return (
                         super::vlm_win::VLM_MODERN_WIN_W,
                         super::vlm_win::VLM_MODERN_WIN_H,
@@ -2598,6 +2680,8 @@ impl Mod4WinApp {
                         super::vlm_win::VLM_FULLSCREEN_W,
                         super::vlm_win::VLM_FULLSCREEN_H,
                     )
+                } else if let Some((cw, ch)) = self.vlm_state.custom_size {
+                    (cw, ch)
                 } else {
                     (
                         super::vlm_win::VLM_CLASSIC_WIN_W,
@@ -4472,6 +4556,8 @@ impl ApplicationHandler for Mod4WinApp {
             WindowEvent::Resized(new_size) => {
                 let mut updated_scale = None;
                 let mut updated_playlist_rows = None;
+                #[cfg(feature = "vlm")]
+                let mut updated_vlm_size: Option<(u32, u32)> = None;
                 let is_mod_skin = {
                     let st = self.shared_state.lock().unwrap();
                     self.is_modern_skin(&st)
@@ -4481,6 +4567,8 @@ impl ApplicationHandler for Mod4WinApp {
                 } else {
                     self.scale_factor.clamp(0.5, 4.0)
                 };
+                #[cfg(feature = "vlm")]
+                let vlm_is_fs = self.vlm_state.fullscreen;
                 if let Some(surf) = self.windows.get_mut(&id)
                     && new_size.width > 0 && new_size.height > 0 {
                         if let Some(rdir) = surf.active_resize_dir {
@@ -4539,13 +4627,50 @@ impl ApplicationHandler for Mod4WinApp {
                                     .resize_surface(target_phys_w, new_size.height.max(1));
                                 updated_playlist_rows = Some(new_rows);
                             } else {
+                                #[cfg(feature = "vlm")]
+                                if surf.kind == WindowKind::Vlm && !vlm_is_fs {
+                                    let vw = ((new_size.width as f64) / cur_scale)
+                                        .round()
+                                        .clamp(260.0, 1920.0) as u32;
+                                    let vh = ((new_size.height as f64) / cur_scale)
+                                        .round()
+                                        .clamp(210.0, 1440.0) as u32;
+                                    surf.width = vw;
+                                    surf.height = vh;
+                                    let _ = surf.pixels.resize_buffer(vw, vh);
+                                    updated_vlm_size = Some((vw, vh));
+                                }
                                 let _ = surf.pixels.resize_surface(new_size.width, new_size.height);
                             }
                         } else {
+                            #[cfg(feature = "vlm")]
+                            if surf.kind == WindowKind::Vlm && !vlm_is_fs {
+                                let exp_phys_w = ((surf.width as f64) * cur_scale).round() as i32;
+                                let exp_phys_h = ((surf.height as f64) * cur_scale).round() as i32;
+                                if (new_size.width as i32 - exp_phys_w).abs() > 2
+                                    || (new_size.height as i32 - exp_phys_h).abs() > 2
+                                {
+                                    let vw = ((new_size.width as f64) / cur_scale)
+                                        .round()
+                                        .clamp(260.0, 1920.0) as u32;
+                                    let vh = ((new_size.height as f64) / cur_scale)
+                                        .round()
+                                        .clamp(210.0, 1440.0) as u32;
+                                    surf.width = vw;
+                                    surf.height = vh;
+                                    let _ = surf.pixels.resize_buffer(vw, vh);
+                                    updated_vlm_size = Some((vw, vh));
+                                }
+                            }
                             let _ = surf.pixels.resize_surface(new_size.width, new_size.height);
                         }
                         surf.window.request_redraw();
                     }
+                #[cfg(feature = "vlm")]
+                if let Some((vw, vh)) = updated_vlm_size {
+                    self.vlm_state.custom_size = Some((vw, vh));
+                    self.persist_vlm_to_ini();
+                }
                 if let Some(sc) = updated_scale {
                     self.scale_factor = sc;
                     self.setup_cfg.gui_scale = sc;
@@ -4834,14 +4959,20 @@ impl ApplicationHandler for Mod4WinApp {
                     return;
                 };
                 if button == MouseButton::Left {
+                    #[cfg(feature = "vlm")]
+                    let block_resize = surf.kind == WindowKind::Vlm && self.vlm_state.fullscreen;
+                    #[cfg(not(feature = "vlm"))]
+                    let block_resize = false;
                     let cur_size = surf.window.inner_size();
-                    if let Some(rdir) = detect_resize_direction_for_window(
-                        surf.kind,
-                        is_mod_skin,
-                        surf.mouse_pos.0,
-                        surf.mouse_pos.1,
-                        cur_size,
-                    ) {
+                    if !block_resize
+                        && let Some(rdir) = detect_resize_direction_for_window(
+                            surf.kind,
+                            is_mod_skin,
+                            surf.mouse_pos.0,
+                            surf.mouse_pos.1,
+                            cur_size,
+                        )
+                    {
                         surf.active_resize_dir = Some(rdir);
                         let _ = surf.window.drag_resize_window(rdir);
                         return;
@@ -5017,6 +5148,7 @@ impl ApplicationHandler for Mod4WinApp {
                         if kind == WindowKind::Vlm {
                             self.vlm_state.auto_cycle = false;
                             self.vlm_state.step_preset(if lines > 0 { 1 } else { -1 });
+                            self.persist_vlm_to_ini();
                         }
                     }
                 }
@@ -5063,6 +5195,42 @@ impl ApplicationHandler for Mod4WinApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(ref si) = self.single_instance {
+            let mut ipc_cmds = Vec::new();
+            si.poll(&mut ipc_cmds);
+            if !ipc_cmds.is_empty() {
+                let mut need_focus = false;
+                for cmd in ipc_cmds {
+                    match cmd {
+                        crate::single_instance::IpcCommand::Focus => {
+                            need_focus = true;
+                        }
+                        crate::single_instance::IpcCommand::OpenPath(p) => {
+                            need_focus = true;
+                            let accepted = {
+                                let mut st = self.shared_state.lock().unwrap();
+                                st.open_external_ipc_path(&p)
+                            };
+                            if accepted {
+                                self.ini_save_dirty = true;
+                            }
+                        }
+                    }
+                }
+                if need_focus
+                    && let Some(&main_id) = self.kind_to_id.get(&WindowKind::Main)
+                {
+                    if let Some(surf) = self.windows.get(&main_id) {
+                        #[cfg(not(feature = "retro-win32"))]
+                        surf.window.set_minimized(false);
+                        surf.window.focus_window();
+                        surf.window.request_redraw();
+                    }
+                    self.bring_all_windows_to_front(main_id);
+                }
+            }
+        }
+
         self.poll_held_button_repeat();
         let _ = self.poll_touch_long_press_and_kinetic(event_loop);
         self.poll_playlist_meta_scanner();

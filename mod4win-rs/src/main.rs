@@ -32,7 +32,7 @@ use mod4win_rs::engine::loader::{load_module_with_ext, LoadedModule};
 use mod4win_rs::engine::sequencer::Sequencer;
 use mod4win_rs::engine::types::{ModType, Note, SoundSettings, MAX_M4W_CHANNELS};
 #[cfg(not(feature = "retro-win32"))]
-use mod4win_rs::ui::{handle_audio_cycle_and_sync, run_ui, LiveAudioProcessor};
+use mod4win_rs::ui::{handle_audio_cycle_and_sync, run_ui_with_instance, LiveAudioProcessor};
 #[cfg(feature = "retro-win32")]
 #[allow(unused_imports)]
 use mod4win_rs::win32s_shim as _;
@@ -659,6 +659,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "diff-suite"))]
     let is_diff_suite_active = false;
 
+    // Single-Instance-Schutz im GUI-Modus: läuft bereits eine Instanz, übergeben wir
+    // optional `file_arg` per IPC, holen das laufende Fenster nach vorn und beenden uns sofort.
+    let single_instance_guard = if !no_gui && !is_diff_suite_active {
+        match mod4win_rs::single_instance::try_acquire_or_forward(file_arg.as_deref()) {
+            mod4win_rs::single_instance::SingleInstanceOutcome::Primary(guard) => Some(guard),
+            mod4win_rs::single_instance::SingleInstanceOutcome::SecondaryForwarded => {
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
     let mut restored_from_state_saver = false;
     let mut cli_mol_playlist: Option<Vec<std::path::PathBuf>> = None;
     let mut restore_saved_playlist_only = false;
@@ -1053,6 +1066,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(feature = "retro-win32")]
     {
+        let _ = &single_instance_guard;
         mod4win_rs::ui::retro_host::run_retro_win32_player(
             shared_ui_state,
             sequencer_mutex,
@@ -1392,7 +1406,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !no_gui {
             // UI-Schleife auf dem Haupt-Thread ausführen
             println!("Öffne grafische Benutzeroberfläche...");
-            if let Err(e) = run_ui(Arc::clone(&shared_ui_state)) {
+            if let Err(e) =
+                run_ui_with_instance(Arc::clone(&shared_ui_state), single_instance_guard)
+            {
                 eprintln!("UI-Fehler: {}. Schalte auf Konsolenmodus um...", e);
                 run_console_loop(&finished, &sequencer_mutex);
             }

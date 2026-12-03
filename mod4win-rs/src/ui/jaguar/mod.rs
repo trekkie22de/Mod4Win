@@ -1078,6 +1078,8 @@ pub struct JaguarVm {
     bios_rsa_armed: bool,
     bios_rsa_done: bool,
     booted_with_intro: bool,
+    need_initial_gm: bool,
+    pub initial_preset: (u8, u8),
     pub frame_count: u64,
 }
 
@@ -1095,6 +1097,8 @@ impl JaguarVm {
             bios_rsa_armed: false,
             bios_rsa_done: false,
             booted_with_intro: false,
+            need_initial_gm: true,
+            initial_preset: (0, 4),
             frame_count: 0,
         };
         vm.boot_direct_vlm();
@@ -1126,6 +1130,7 @@ impl JaguarVm {
         self.dsp.reset();
         self.vc = 0;
         self.lower_field = false;
+        self.need_initial_gm = true;
         self.frame_count = 0;
     }
 
@@ -1226,12 +1231,8 @@ impl JaguarVm {
             return false;
         }
         let pc = self.cpu.pc & 0x00FF_FFFF;
-        // Once `vlm.abs` takes over, 68k PC lives in $192000..$1B0000 (or its ISR)
-        if (VLM_BASE_ADDR..0x001C_0000).contains(&pc) {
-            return false;
-        }
-        // Also check `vlm.abs`'s `davesvec` ($199994) which `audio:` initializes immediately
-        self.fabric.dram_get_u32(0x0019_9994) != 0x0019_62CC
+        // Stay `true` throughout `jagbios.bin` until our `$802000` handoff triggers `boot_direct_vlm()`.
+        !(VLM_BASE_ADDR..0x001C_0000).contains(&pc)
     }
 
     #[inline]
@@ -1258,15 +1259,19 @@ impl JaguarVm {
     /// Directly select any of Jeff Minter's 10 banks (`0..=9`, where `9` = Secret Bank 10!)
     /// and 9 sub-effects (`1..=9`) using `vlm.abs`'s native `action` dispatch (`gm` / `skidoo`).
     pub fn select_preset(&mut self, bank: usize, sub_effect: usize) {
-        if !self.vlm_started() {
-            return;
-        }
         let b = bank.min(9) as u16;
         let s = sub_effect.clamp(1, 9) as u16;
+        self.initial_preset = (b as u8, s as u8);
+        if !self.vlm_started() {
+            self.need_initial_gm = true;
+            return;
+        }
+        let was_unactivated = self.need_initial_gm;
+        self.need_initial_gm = false;
         let cur_b = self.fabric.dram_get_u16(VLM_VAR_IMATRIX);
         self.fabric.dram_set_u16(VLM_VAR_IMATRIX, b);
         self.fabric.dram_set_u16(VLM_VAR_SKID, s);
-        if b != cur_b {
+        if was_unactivated || b != cur_b {
             self.fabric.dram_set_u32(VLM_VAR_ACTION, VLM_FN_GM);
         } else {
             self.fabric.dram_set_u32(VLM_VAR_ACTION, VLM_FN_SKIDOO);
@@ -1474,6 +1479,18 @@ impl JaguarVm {
                     };
                     self.cpu.execute(&mut bus, m_clks as i32);
                 }
+                if self.booted_with_intro {
+                    let pc24 = self.cpu.pc & 0x00FF_FFFF;
+                    if (CART_ENTRY_ADDR..CART_ENTRY_ADDR + 0x100).contains(&pc24) {
+                        // `jagbios.bin` has completed the Jaguar Startup Intro and jumped to `$802000`:
+                        // perform a clean hardware handoff into `VLM-1` (zeroing BIOS DRAM/SRAM/Blitter residue).
+                        let saved_tx_nz = self.fabric.jerry.tx_nonzero_samples;
+                        self.boot_direct_vlm();
+                        self.fabric.jerry.tx_nonzero_samples = saved_tx_nz;
+                        self.frame_count += 1;
+                        return;
+                    }
+                }
                 if self.fabric.pending_m68k_irq_check {
                     self.sync_m68k_irq();
                 }
@@ -1528,6 +1545,11 @@ impl JaguarVm {
             if (self.vc & 0x07FF) == 0 {
                 break;
             }
+        }
+
+        if self.need_initial_gm && self.vlm_started() {
+            let (b, s) = self.initial_preset;
+            self.select_preset(b as usize, s as usize);
         }
 
         self.frame_count += 1;
@@ -1660,36 +1682,56 @@ mod tests {
 
         let mut intro_audio = Vec::new();
         let mut peak_lit_pixels = 0usize;
+        let mut post_intro_lit_pixels = 0usize;
         let mut transitioned_frame = None;
 
         for f in 1..=520 {
+            if transitioned_frame.is_some() {
+                let mut pcm = Vec::with_capacity(735);
+                for i in 0..735 {
+                    let t = ((f * 735 + i) as f64) / 44_100.0;
+                    let bass = (t * std::f64::consts::TAU * 85.0).sin() * 14_000.0;
+                    let mid = (t * std::f64::consts::TAU * 440.0).sin() * 9_000.0;
+                    let high = (t * std::f64::consts::TAU * 3_500.0).sin() * 6_000.0;
+                    let l = (bass + mid + high) as i16;
+                    let r = (bass - mid + high) as i16;
+                    pcm.push((l, r));
+                }
+                vm.push_live_pcm(&pcm);
+            }
             vm.step_frame();
             vm.drain_intro_audio(44_100, &mut intro_audio);
             let (rgba, stride, w, h) = vm.frame_rgba();
             let (lit, sum) = count_lit_pixels(rgba, stride, w, h);
-            if lit > peak_lit_pixels {
-                peak_lit_pixels = lit;
+            if transitioned_frame.is_none() {
+                if lit > peak_lit_pixels {
+                    peak_lit_pixels = lit;
+                }
+            } else if lit > post_intro_lit_pixels {
+                post_intro_lit_pixels = lit;
             }
             if matches!(f, 75 | 140 | 210 | 330) {
                 dump_bmp_if_requested(&format!("intro_f{f:03}"), rgba, stride, w, h);
             }
-            if std::env::var("JAG_TEST_TRACE").is_ok() && (f % 30 == 0 || !vm.is_in_intro()) {
+            if std::env::var("JAG_TEST_TRACE").is_ok() && (f % 30 == 0 || transitioned_frame.is_some()) {
                 eprintln!(
-                    "[INTRO f={:03}] pc=${:06X} in_intro={} w={}x{} lit={} rgb_sum={:?} tx_nz={} smode=${:04X} sclk={}",
+                    "[INTRO f={:03}] pc=${:06X} in_intro={} vlm_started={} w={}x{} lit={} rgb_sum={:?}",
                     f,
                     vm.cpu.pc,
                     vm.is_in_intro(),
+                    vm.vlm_started(),
                     w,
                     h,
                     lit,
                     sum,
-                    vm.fabric.jerry.tx_nonzero_samples,
-                    vm.fabric.jerry.smode,
-                    vm.fabric.jerry.sclk
                 );
             }
             if !vm.is_in_intro() && transitioned_frame.is_none() {
                 transitioned_frame = Some(f);
+            }
+            if let Some(tf) = transitioned_frame
+                && f >= tf + 45
+            {
                 break;
             }
         }
@@ -1714,6 +1756,10 @@ mod tests {
             "Expected jagbios.bin to finish intro and jump into vlm.abs, stuck at PC=${:06X} BG=${:04X}",
             vm.cpu.pc,
             vm.fabric.tom().get16(op::BG)
+        );
+        assert!(
+            post_intro_lit_pixels > 500,
+            "Expected VLM-1 to render live visuals immediately after Jaguar Intro handoff, got post_intro_lit_pixels={post_intro_lit_pixels}"
         );
     }
 

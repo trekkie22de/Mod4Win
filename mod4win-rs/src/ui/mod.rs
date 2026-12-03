@@ -142,12 +142,22 @@ pub fn disable_windows_background_throttling() {
 /// Startet die MOD4WIN Multi-Window-Oberfläche über Winit und Pixels auf dem Hauptthread.
 #[cfg(not(feature = "retro-win32"))]
 pub fn run_ui(shared_state: Arc<Mutex<UiSharedState>>) -> Result<(), Box<dyn std::error::Error>> {
+    run_ui_with_instance(shared_state, None)
+}
+
+/// Startet die MOD4WIN Multi-Window-Oberfläche inklusive optionalem Single-Instance-IPC-Guard.
+#[cfg(not(feature = "retro-win32"))]
+pub fn run_ui_with_instance(
+    shared_state: Arc<Mutex<UiSharedState>>,
+    single_instance: Option<crate::single_instance::SingleInstanceGuard>,
+) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "windows")]
     disable_windows_background_throttling();
 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = Mod4WinApp::new(shared_state);
+    app.single_instance = single_instance;
     event_loop.run_app(&mut app)?;
     Ok(())
 }

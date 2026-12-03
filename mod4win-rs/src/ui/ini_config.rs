@@ -181,6 +181,20 @@ pub struct Mod4WinIniConfig {
     pub gui_scale: f64,
     /// Anzahl der sichtbaren Zeilen im Playlist-Dock des Modern Skins (`5..=36`, Standard `9` = `225 px` Höhe)
     pub modern_playlist_rows: u8,
+    /// Zuletzt gewählte Visualizer-Bank (`0..=9` = Bänke `A..J` / `1..10`, Standard `0`)
+    pub vlm_bank: u8,
+    /// Zuletzt gewählter Visualizer-Sub-Effekt (`1..=9`, Standard `4` = `1-4 (A4)`)
+    pub vlm_sub: u8,
+    /// Gespeicherter Auto-Cycle-Modus (`None` = Engine-Default, `Some(true/false)` = explizite Nutzerwahl)
+    pub vlm_auto_cycle: Option<bool>,
+    /// CRT-Scanlines im Visualizer (`true` = aktiv)
+    pub vlm_crt_scanlines: bool,
+    /// Erzwingt die eingebaute AVS-Engine trotz installierter Jaguar-ROMs (`N`-Taste)
+    pub vlm_force_avs: bool,
+    /// Frei skalierte virtuelle Breite des VLM-Fensters (`0` = Skin-Standardgröße `376`/`392`)
+    pub vlm_width: u32,
+    /// Frei skalierte virtuelle Höhe des VLM-Fensters (`0` = Skin-Standardgröße `288`/`298`)
+    pub vlm_height: u32,
     /// Beim Beenden geöffnete Unterfenster (`"INFO"`, `"INSTRUMENTS"`, `"EFFECTS"`, `"QUICK_SELECT"`, `"OPEN_DIALOG"`, `"SETUP"`, `"HELP"`, ...)
     pub saved_open_windows: Vec<String>,
     /// Gespeicherte Fensterpositionen (`"MAIN"`, `"MINI"`, `"EFFECTS"`, `"INFO"`, `"INSTRUMENTS"`, `"SETUP"`, ...)
@@ -276,6 +290,13 @@ impl Default for Mod4WinIniConfig {
             skin_mode: 0,
             gui_scale: 1.0,
             modern_playlist_rows: 9,
+            vlm_bank: 0,
+            vlm_sub: 4,
+            vlm_auto_cycle: None,
+            vlm_crt_scanlines: true,
+            vlm_force_avs: false,
+            vlm_width: 0,
+            vlm_height: 0,
             saved_open_windows: Vec::new(),
             window_positions: HashMap::new(),
             peaks: HashMap::new(),
@@ -567,6 +588,39 @@ impl Mod4WinIniConfig {
                             cfg.modern_playlist_rows = rows.clamp(5, 36);
                         }
                     }
+                    "VLMBANK" => {
+                        if let Ok(b) = val.parse::<u8>() {
+                            cfg.vlm_bank = b.min(9);
+                        }
+                    }
+                    "VLMSUB" => {
+                        if let Ok(s) = val.parse::<u8>() {
+                            cfg.vlm_sub = s.clamp(1, 9);
+                        }
+                    }
+                    "VLMAUTOCYCLE" => {
+                        cfg.vlm_auto_cycle = match val.trim() {
+                            "1" => Some(true),
+                            "0" => Some(false),
+                            _ => None,
+                        };
+                    }
+                    "VLMCRTSCANLINES" => {
+                        cfg.vlm_crt_scanlines = val != "0";
+                    }
+                    "VLMFORCEAVS" => {
+                        cfg.vlm_force_avs = val != "0";
+                    }
+                    "VLMWIDTH" => {
+                        if let Ok(w) = val.parse::<u32>() {
+                            cfg.vlm_width = if w == 0 { 0 } else { w.clamp(260, 1920) };
+                        }
+                    }
+                    "VLMHEIGHT" => {
+                        if let Ok(h) = val.parse::<u32>() {
+                            cfg.vlm_height = if h == 0 { 0 } else { h.clamp(210, 1440) };
+                        }
+                    }
                     "OPENWINDOWS" => {
                         cfg.saved_open_windows = val
                             .split(',')
@@ -751,6 +805,26 @@ impl Mod4WinIniConfig {
             "ModernPlaylistRows={}\r\n",
             self.modern_playlist_rows.clamp(5, 36)
         ));
+        out.push_str(&format!("VlmBank={}\r\n", self.vlm_bank.min(9)));
+        out.push_str(&format!("VlmSub={}\r\n", self.vlm_sub.clamp(1, 9)));
+        if let Some(ac) = self.vlm_auto_cycle {
+            out.push_str(&format!("VlmAutoCycle={}\r\n", u8::from(ac)));
+        }
+        out.push_str(&format!(
+            "VlmCrtScanlines={}\r\n",
+            u8::from(self.vlm_crt_scanlines)
+        ));
+        out.push_str(&format!(
+            "VlmForceAvs={}\r\n",
+            u8::from(self.vlm_force_avs)
+        ));
+        if self.vlm_width >= 260 && self.vlm_height >= 210 {
+            out.push_str(&format!("VlmWidth={}\r\n", self.vlm_width.clamp(260, 1920)));
+            out.push_str(&format!(
+                "VlmHeight={}\r\n",
+                self.vlm_height.clamp(210, 1440)
+            ));
+        }
         out.push_str(&format!(
             "OpenWindows={}\r\n\r\n",
             self.saved_open_windows.join(",")

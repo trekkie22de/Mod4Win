@@ -1476,6 +1476,7 @@ impl Mod4WinApp {
                             } else {
                                 self.vlm_state.auto_cycle = false;
                                 self.vlm_state.step_preset(-1);
+                                self.persist_vlm_to_ini();
                             }
                             return;
                         }
@@ -1486,6 +1487,7 @@ impl Mod4WinApp {
                             } else {
                                 self.vlm_state.auto_cycle = false;
                                 self.vlm_state.step_preset(1);
+                                self.persist_vlm_to_ini();
                             }
                             return;
                         }
@@ -1496,6 +1498,7 @@ impl Mod4WinApp {
                             } else {
                                 self.vlm_state.auto_cycle = false;
                                 self.vlm_state.step_preset(-9);
+                                self.persist_vlm_to_ini();
                             }
                             return;
                         }
@@ -1506,6 +1509,7 @@ impl Mod4WinApp {
                             } else {
                                 self.vlm_state.auto_cycle = false;
                                 self.vlm_state.step_preset(9);
+                                self.persist_vlm_to_ini();
                             }
                             return;
                         }

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::app::{Mod4WinApp, UiSharedState, WindowKind};
 use super::avs::AvsEngine;
+use super::ini_config::Mod4WinIniConfig;
 use super::jaguar::JaguarVm;
 use super::jaguar::jerry::JagButton;
 use super::modern_skin::{draw_modern_hw_btn, draw_modern_lcd_box, draw_modern_window_shell};
@@ -74,6 +75,8 @@ pub struct VlmState {
     pub jaguar_vm: Option<JaguarVm>,
     pub avs: Option<AvsEngine>,
     discovered_once: bool,
+    saved_preset: (u8, u8), // (bank 0..=9, sub 1..=9)
+    explicit_auto_cycle: Option<bool>,
     avs_bank_shadow: usize,
     avs_sub_shadow: usize,
     pub force_avs: bool,
@@ -81,6 +84,7 @@ pub struct VlmState {
     pub auto_cycle: bool,
     pub crt_scanlines: bool,
     pub show_osd_always: bool,
+    pub custom_size: Option<(u32, u32)>,
     pub osd_until: Instant,
 
     last_step_instant: Option<Instant>,
@@ -89,8 +93,11 @@ pub struct VlmState {
     auto_cycle_frames: u32,
     pending_preset: Option<(usize, usize)>,
     button_hold_frames: [u8; 21],
+    was_mod_playing: bool,
+    attract_phase: f64,
 
     rx_scratch: Vec<(i16, i16)>,
+    attract_scratch: Vec<(i16, i16)>,
     intro_tx_scratch: Vec<(i16, i16)>,
 }
 
@@ -108,13 +115,16 @@ impl VlmState {
             jaguar_vm: None,
             avs: None,
             discovered_once: false,
+            saved_preset: (0, 4),
+            explicit_auto_cycle: None,
             avs_bank_shadow: 0,
-            avs_sub_shadow: 0,
+            avs_sub_shadow: 3,
             force_avs: false,
             fullscreen: false,
             auto_cycle: false,
             crt_scanlines: true,
             show_osd_always: false,
+            custom_size: None,
             osd_until: Instant::now() + Duration::from_secs(3),
             last_step_instant: None,
             accum_ns: 0,
@@ -122,8 +132,51 @@ impl VlmState {
             auto_cycle_frames: 0,
             pending_preset: None,
             button_hold_frames: [0; 21],
+            was_mod_playing: false,
+            attract_phase: 0.0,
             rx_scratch: Vec::new(),
+            attract_scratch: Vec::new(),
             intro_tx_scratch: Vec::new(),
+        }
+    }
+
+    pub fn from_ini(ini: &Mod4WinIniConfig) -> Self {
+        let mut s = Self::new();
+        let bank = ini.vlm_bank.min(9);
+        let sub = ini.vlm_sub.clamp(1, 9);
+        s.saved_preset = (bank, sub);
+        s.avs_bank_shadow = bank as usize;
+        s.avs_sub_shadow = (sub as usize).saturating_sub(1);
+        s.explicit_auto_cycle = ini.vlm_auto_cycle;
+        s.auto_cycle = ini.vlm_auto_cycle.unwrap_or(false);
+        s.crt_scanlines = ini.vlm_crt_scanlines;
+        s.force_avs = ini.vlm_force_avs;
+        if ini.vlm_width >= 260 && ini.vlm_height >= 210 {
+            s.custom_size = Some((
+                ini.vlm_width.clamp(260, 1920),
+                ini.vlm_height.clamp(210, 1440),
+            ));
+        }
+        s
+    }
+
+    pub fn sync_to_ini(&self, ini: &mut Mod4WinIniConfig) {
+        let (b, s) = if self.discovered_once && !self.is_in_intro() {
+            self.effective_bank_and_effect()
+        } else {
+            (self.saved_preset.0 as usize, self.saved_preset.1 as usize)
+        };
+        ini.vlm_bank = b.min(9) as u8;
+        ini.vlm_sub = s.clamp(1, 9) as u8;
+        ini.vlm_auto_cycle = self.explicit_auto_cycle;
+        ini.vlm_crt_scanlines = self.crt_scanlines;
+        ini.vlm_force_avs = self.force_avs;
+        if let Some((cw, ch)) = self.custom_size {
+            ini.vlm_width = cw.clamp(260, 1920);
+            ini.vlm_height = ch.clamp(210, 1440);
+        } else {
+            ini.vlm_width = 0;
+            ini.vlm_height = 0;
         }
     }
 
@@ -133,11 +186,15 @@ impl VlmState {
             self.discovered_once = true;
             let mut vm = JaguarVm::try_discover();
             if let Some(ref mut j) = vm {
+                j.initial_preset = self.saved_preset;
                 for _ in 0..22 {
                     j.step_frame();
                 }
+                if let Some(ac) = self.explicit_auto_cycle {
+                    self.auto_cycle = ac;
+                }
             } else {
-                self.auto_cycle = true;
+                self.auto_cycle = self.explicit_auto_cycle.unwrap_or(true);
             }
             self.jaguar_vm = vm;
         }
@@ -198,20 +255,27 @@ impl VlmState {
         // Also re-scan if the user initially opened VLM with only `jagcd.rom` and later
         // dropped `[BIOS]_Atari_Jaguar_(World).j64` / `jagbios.bin` into the ROM folder!
         if self.jaguar_vm.as_ref().is_none_or(|vm| !vm.has_bios())
-            && let Some(fresh) = JaguarVm::try_discover()
+            && let Some(mut fresh) = JaguarVm::try_discover()
         {
+            fresh.initial_preset = self.saved_preset;
             self.jaguar_vm = Some(fresh);
         }
         self.last_step_instant = Some(Instant::now());
         self.accum_ns = 0;
         self.auto_cycle_frames = 0;
-        self.pending_preset = None;
+        self.pending_preset = Some((self.saved_preset.0 as usize, self.saved_preset.1 as usize));
         self.button_hold_frames = [0; 21];
+        self.was_mod_playing = mod_playing;
         if let Some(ref mut vm) = self.jaguar_vm {
+            vm.initial_preset = self.saved_preset;
             vm.clear_buttons();
             vm.clear_live_pcm();
         }
         if let Some(ref mut avs) = self.avs {
+            avs.select_preset(
+                self.saved_preset.0 as usize,
+                (self.saved_preset.1 as usize).saturating_sub(1),
+            );
             avs.clear_live_pcm();
         }
 
@@ -276,7 +340,7 @@ impl VlmState {
             {
                 vm.current_bank_and_effect()
             } else {
-                (0, 4)
+                (self.saved_preset.0 as usize, self.saved_preset.1 as usize)
             }
         } else if let Some(ref avs) = self.avs {
             (avs.bank, avs.sub + 1)
@@ -298,8 +362,16 @@ impl VlmState {
         self.ensure_initialized();
         let b = bank.min(9);
         let s = sub.clamp(1, 9);
-        if self.using_jaguar() {
-            if let Some(ref mut vm) = self.jaguar_vm {
+        self.saved_preset = (b as u8, s as u8);
+        self.avs_bank_shadow = b;
+        self.avs_sub_shadow = s - 1;
+        if let Some(ref mut avs) = self.avs {
+            avs.select_preset(b, s - 1);
+        }
+        let using_jag = self.using_jaguar();
+        if let Some(ref mut vm) = self.jaguar_vm {
+            vm.initial_preset = (b as u8, s as u8);
+            if using_jag {
                 if vm.vlm_started() {
                     vm.select_preset(b, s);
                     self.pending_preset = None;
@@ -307,9 +379,8 @@ impl VlmState {
                     self.pending_preset = Some((b, s));
                 }
             }
-        } else {
-            self.avs_bank_shadow = b;
-            self.avs_sub_shadow = s - 1;
+        }
+        if !using_jag {
             self.ensure_avs().select_preset(b, s - 1);
         }
         self.auto_cycle_frames = 0;
@@ -318,12 +389,14 @@ impl VlmState {
 
     pub fn select_bank(&mut self, bank_0_to_9: u8) {
         self.auto_cycle = false;
+        self.explicit_auto_cycle = Some(false);
         let (_, cur_eff) = self.effective_bank_and_effect();
         self.select_bank_and_sub(bank_0_to_9 as usize, cur_eff);
     }
 
     pub fn select_sub(&mut self, sub_0_to_8: u8) {
         self.auto_cycle = false;
+        self.explicit_auto_cycle = Some(false);
         let (cur_bank, _) = self.effective_bank_and_effect();
         self.select_bank_and_sub(cur_bank, (sub_0_to_8 as usize) + 1);
     }
@@ -344,6 +417,7 @@ impl VlmState {
 
     pub fn toggle_auto(&mut self) {
         self.auto_cycle = !self.auto_cycle;
+        self.explicit_auto_cycle = Some(self.auto_cycle);
         self.auto_cycle_frames = 0;
         self.touch_osd();
     }
@@ -355,6 +429,7 @@ impl VlmState {
             self.discovered_once = true;
             let mut vm = JaguarVm::try_discover();
             if let Some(ref mut j) = vm {
+                j.initial_preset = self.saved_preset;
                 for _ in 0..22 {
                     j.step_frame();
                 }
@@ -371,15 +446,21 @@ impl VlmState {
         }
         self.button_hold_frames = [0; 21];
         self.auto_cycle_frames = 0;
+        let (sb, ss) = (self.saved_preset.0 as usize, self.saved_preset.1 as usize);
         if let Some(ref mut vm) = self.jaguar_vm {
             vm.clear_buttons();
             vm.clear_live_pcm();
             if self.force_avs && vm.is_in_intro() {
                 vm.boot_direct_vlm();
             }
+            if !self.force_avs {
+                vm.select_preset(sb, ss);
+            }
         }
         if !self.using_jaguar() {
-            self.ensure_avs().clear_live_pcm();
+            let avs = self.ensure_avs();
+            avs.select_preset(sb, ss.saturating_sub(1));
+            avs.clear_live_pcm();
         }
         self.touch_osd();
     }
@@ -471,6 +552,18 @@ impl VlmState {
                 (vx + pad_x, vy, target_w_from_h.max(1), vh)
             } else {
                 let target_h = ((vw * 3) / 4).max(1);
+                let pad_y = ((vh - target_h) / 2) as i32;
+                (vx, vy + pad_y, vw, target_h)
+            }
+        } else if !self.fullscreen && (vw * 15 > vh * 25 || vh * 22 > vw * 17) {
+            // Preserve authentic ~22:15 (`352:240` NTSC CRT) aspect centered inside the black
+            // CRT bezel when the user resizes the VLM window to a wide or tall aspect ratio.
+            let target_w_from_h = (vh * 22) / 15;
+            if target_w_from_h <= vw {
+                let pad_x = ((vw - target_w_from_h) / 2) as i32;
+                (vx + pad_x, vy, target_w_from_h.max(1), vh)
+            } else {
+                let target_h = ((vw * 15) / 22).max(1);
                 let pad_y = ((vh - target_h) / 2) as i32;
                 (vx, vy + pad_y, vw, target_h)
             }
@@ -647,6 +740,15 @@ fn draw_classic_vlm_btn(
 }
 
 impl Mod4WinApp {
+    /// Syncs current VLM/AVS preset, options, and custom window size into `MOD4WIN.INI` state.
+    pub(crate) fn persist_vlm_to_ini(&mut self) {
+        self.vlm_state.sync_to_ini(&mut self.setup_cfg);
+        if let Ok(mut st) = self.shared_state.lock() {
+            self.vlm_state.sync_to_ini(&mut st.ini_config);
+        }
+        self.ini_save_dirty = true;
+    }
+
     /// Advances the active visualization backend (`JaguarVm` or `AvsEngine`) locked to `60.05 Hz`.
     pub(crate) fn step_vlm_if_open(&mut self) {
         if !self.is_window_open(WindowKind::Vlm) {
@@ -700,19 +802,50 @@ impl Mod4WinApp {
             (playing, st.live_output_sample_rate.max(8_000))
         };
 
+        let started_playing = mod_playing && !self.vlm_state.was_mod_playing;
+        self.vlm_state.was_mod_playing = mod_playing;
+        let prev_saved = self.vlm_state.saved_preset;
+
         if self.vlm_state.using_jaguar() {
-            if mod_playing {
-                if !self.vlm_state.rx_scratch.is_empty()
-                    && let Some(ref mut vm) = self.vlm_state.jaguar_vm
-                {
+            if mod_playing
+                && let Some(ref mut vm) = self.vlm_state.jaguar_vm
+            {
+                if started_playing {
+                    vm.clear_live_pcm();
+                }
+                if !self.vlm_state.rx_scratch.is_empty() {
                     vm.push_live_pcm(&self.vlm_state.rx_scratch);
                 }
-            } else if let Some(ref mut vm) = self.vlm_state.jaguar_vm {
-                vm.clear_live_pcm();
             }
 
+            let was_in_intro = self.vlm_state.is_in_intro();
             self.vlm_state.intro_tx_scratch.clear();
             for _ in 0..steps_due {
+                // When stopped (`!mod_playing`) and past the Jaguar Startup Intro, feed a gentle,
+                // completely silent-to-speakers multi-band attract carrier into `Jerry`'s internal
+                // `ians.s` 64-bin FFT so `VLM-1` immediately lights up and gently breathes after
+                // the Jaguar Intro instead of showing a black screen while stopped!
+                if !mod_playing
+                    && let Some(ref mut vm) = self.vlm_state.jaguar_vm
+                    && !vm.is_in_intro()
+                {
+                    self.vlm_state.attract_scratch.clear();
+                    let ph0 = self.vlm_state.attract_phase;
+                    for i in 0..735 {
+                        let t = ph0 + (i as f64) * (1.0 / 44_100.0);
+                        let env = 0.55 + 0.45 * (t * 1.35).sin();
+                        let bass = (t * std::f64::consts::TAU * 82.0).sin() * 9_500.0 * env;
+                        let mid = (t * std::f64::consts::TAU * 392.0).sin() * 6_200.0 * env;
+                        let high = (t * std::f64::consts::TAU * 3_300.0).sin() * 4_200.0 * env;
+                        let l = (bass + mid + high) as i16;
+                        let r = (bass - mid + high) as i16;
+                        self.vlm_state.attract_scratch.push((l, r));
+                    }
+                    self.vlm_state.attract_phase =
+                        (ph0 + 735.0 / 44_100.0) % (3600.0 * std::f64::consts::TAU);
+                    vm.push_live_pcm(&self.vlm_state.attract_scratch);
+                }
+
                 self.vlm_state.tick_held_buttons();
                 if let Some(ref mut vm) = self.vlm_state.jaguar_vm {
                     vm.step_frame();
@@ -724,6 +857,12 @@ impl Mod4WinApp {
                     }
                     if vm.is_in_intro() && !mod_playing {
                         vm.drain_intro_audio(out_rate, &mut self.vlm_state.intro_tx_scratch);
+                    }
+                    if vm.vlm_started() && self.vlm_state.pending_preset.is_none() {
+                        let (cb, cs) = vm.current_bank_and_effect();
+                        self.vlm_state.saved_preset = (cb.min(9) as u8, cs.clamp(1, 9) as u8);
+                        self.vlm_state.avs_bank_shadow = cb.min(9);
+                        self.vlm_state.avs_sub_shadow = cs.clamp(1, 9) - 1;
                     }
                 }
 
@@ -739,6 +878,10 @@ impl Mod4WinApp {
                         self.vlm_state.step_preset(1);
                     }
                 }
+            }
+
+            if was_in_intro && !self.vlm_state.is_in_intro() {
+                self.vlm_state.touch_osd();
             }
 
             if !self.vlm_state.intro_tx_scratch.is_empty()
@@ -773,6 +916,7 @@ impl Mod4WinApp {
                 };
                 self.vlm_state.avs_bank_shadow = b;
                 self.vlm_state.avs_sub_shadow = s;
+                self.vlm_state.saved_preset = (b.min(9) as u8, (s + 1).clamp(1, 9) as u8);
                 if self.vlm_state.auto_cycle && mod_playing {
                     self.vlm_state.auto_cycle_frames += 1;
                     if self.vlm_state.auto_cycle_frames >= 540 {
@@ -781,6 +925,10 @@ impl Mod4WinApp {
                     }
                 }
             }
+        }
+
+        if self.vlm_state.saved_preset != prev_saved {
+            self.persist_vlm_to_ini();
         }
     }
 
@@ -897,6 +1045,29 @@ impl Mod4WinApp {
                 let bx = 8 + (i as i32) * step_x;
                 draw_modern_hw_btn(frame, dw, dh, bx, by, btn_w, 18, lbl, *on);
             }
+            #[cfg(not(feature = "retro-win32"))]
+            for k in 0..3i32 {
+                fill_rect(
+                    frame,
+                    dw,
+                    dh,
+                    dw as i32 - 4 - k * 2,
+                    dh as i32 - 4,
+                    1,
+                    1,
+                    [116, 132, 152, 255],
+                );
+                fill_rect(
+                    frame,
+                    dw,
+                    dh,
+                    dw as i32 - 4,
+                    dh as i32 - 4 - k * 2,
+                    1,
+                    1,
+                    [116, 132, 152, 255],
+                );
+            }
         } else {
             fill_rect(frame, dw, dh, 0, 0, dw, dh, [192, 192, 192, 255]);
             draw_frame_3d_1px(frame, dw, dh, 0, 0, dw, dh, false);
@@ -958,6 +1129,29 @@ impl Mod4WinApp {
                 let bx = 10 + (i as i32) * step_x;
                 draw_classic_vlm_btn(frame, dw, dh, bx, by, btn_w, 16, lbl, *on);
             }
+            #[cfg(not(feature = "retro-win32"))]
+            for k in 0..3i32 {
+                fill_rect(
+                    frame,
+                    dw,
+                    dh,
+                    dw as i32 - 4 - k * 2,
+                    dh as i32 - 4,
+                    1,
+                    1,
+                    [96, 96, 96, 255],
+                );
+                fill_rect(
+                    frame,
+                    dw,
+                    dh,
+                    dw as i32 - 4,
+                    dh as i32 - 4 - k * 2,
+                    1,
+                    1,
+                    [96, 96, 96, 255],
+                );
+            }
         }
     }
 
@@ -1011,7 +1205,9 @@ impl Mod4WinApp {
                 self.toggle_vlm_fullscreen(window);
             } else {
                 self.vlm_state.auto_cycle = false;
+                self.vlm_state.explicit_auto_cycle = Some(false);
                 self.vlm_state.step_preset(1);
+                self.persist_vlm_to_ini();
             }
             return;
         }
@@ -1053,13 +1249,20 @@ impl Mod4WinApp {
                 match idx {
                     0 => {
                         self.vlm_state.auto_cycle = false;
+                        self.vlm_state.explicit_auto_cycle = Some(false);
                         self.vlm_state.step_preset(-1);
+                        self.persist_vlm_to_ini();
                     }
                     1 => {
                         self.vlm_state.auto_cycle = false;
+                        self.vlm_state.explicit_auto_cycle = Some(false);
                         self.vlm_state.step_preset(1);
+                        self.persist_vlm_to_ini();
                     }
-                    2 => self.vlm_state.toggle_auto(),
+                    2 => {
+                        self.vlm_state.toggle_auto();
+                        self.persist_vlm_to_ini();
+                    }
                     3 => {
                         self.vlm_state.pulse_button(JagButton::C, 4);
                         self.vlm_state.touch_osd();
@@ -1067,6 +1270,7 @@ impl Mod4WinApp {
                     4 => {
                         self.vlm_state.crt_scanlines = !self.vlm_state.crt_scanlines;
                         self.vlm_state.touch_osd();
+                        self.persist_vlm_to_ini();
                     }
                     5 => {
                         #[cfg(feature = "retro-win32")]
@@ -1077,6 +1281,7 @@ impl Mod4WinApp {
                             {
                                 st.vlm_intro_tx_pcm.clear();
                             }
+                            self.persist_vlm_to_ini();
                         }
                         #[cfg(not(feature = "retro-win32"))]
                         {
@@ -1139,14 +1344,17 @@ impl Mod4WinApp {
         match ch_upper {
             'A'..='J' => {
                 self.vlm_state.select_bank((ch_upper as u8) - b'A');
+                self.persist_vlm_to_ini();
                 true
             }
             '1'..='9' => {
                 self.vlm_state.select_sub((ch_upper as u8) - b'1');
+                self.persist_vlm_to_ini();
                 true
             }
             '0' => {
                 self.vlm_state.toggle_auto();
+                self.persist_vlm_to_ini();
                 true
             }
             'X' | ' ' => {
@@ -1169,11 +1377,13 @@ impl Mod4WinApp {
                 {
                     st.vlm_intro_tx_pcm.clear();
                 }
+                self.persist_vlm_to_ini();
                 true
             }
             'Z' => {
                 self.vlm_state.crt_scanlines = !self.vlm_state.crt_scanlines;
                 self.vlm_state.touch_osd();
+                self.persist_vlm_to_ini();
                 true
             }
             'O' => {
@@ -1207,6 +1417,39 @@ impl Mod4WinApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_vlm_ini_persistence_and_custom_window_scale() {
+        let mut ini = Mod4WinIniConfig::default();
+        let mut vlm = VlmState::from_ini(&ini);
+        vlm.force_avs = true;
+        vlm.select_bank_and_sub(6, 8);
+        vlm.toggle_auto(); // explicit true or false
+        vlm.crt_scanlines = false;
+        vlm.custom_size = Some((760, 560));
+        vlm.sync_to_ini(&mut ini);
+
+        assert_eq!(ini.vlm_bank, 6);
+        assert_eq!(ini.vlm_sub, 8);
+        assert!(!ini.vlm_crt_scanlines);
+        assert!(ini.vlm_force_avs);
+        assert_eq!(ini.vlm_width, 760);
+        assert_eq!(ini.vlm_height, 560);
+
+        let tmp_ini = std::env::temp_dir().join(format!(
+            "mod4win_vlm_ini_test_{}.ini",
+            std::process::id()
+        ));
+        ini.save_to_file(&tmp_ini).unwrap();
+        let reloaded = Mod4WinIniConfig::load_from_file(&tmp_ini);
+        let _ = std::fs::remove_file(&tmp_ini);
+        let vlm2 = VlmState::from_ini(&reloaded);
+        assert_eq!(vlm2.effective_bank_and_effect(), (6, 8));
+        assert_eq!(vlm2.bank_code(), "7-8 (G8)");
+        assert!(!vlm2.crt_scanlines);
+        assert!(vlm2.force_avs);
+        assert_eq!(vlm2.custom_size, Some((760, 560)));
+    }
 
     #[test]
     fn test_smart_intro_and_avs_fallback_behavior() {

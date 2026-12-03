@@ -80,7 +80,17 @@ const WM_MBUTTONDOWN: UINT = 0x0207;
 const WM_MBUTTONUP: UINT = 0x0208;
 const WM_MOUSEWHEEL: UINT = 0x020A;
 const WM_DROPFILES: UINT = 0x0233;
+const WM_COPYDATA: UINT = 0x004A;
 const MM_WOM_DONE: UINT = 0x03BD;
+const SW_RESTORE: i32 = 9;
+const COPYDATA_MAGIC: usize = 0x4D34_5731; // "M4W1"
+
+#[repr(C)]
+struct CopyDataStruct {
+    dw_data: usize,
+    cb_data: DWORD,
+    lp_data: *const c_void,
+}
 
 const SM_CXSCREEN: i32 = 0;
 const SM_CYSCREEN: i32 = 1;
@@ -277,6 +287,10 @@ unsafe extern "system" {
         lp_char: *mut u16,
         u_flags: UINT,
     ) -> i32;
+    fn FindWindowA(lp_class_name: *const u8, lp_window_name: *const u8) -> HWND;
+    fn SendMessageA(h_wnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
+    fn SetForegroundWindow(h_wnd: HWND) -> BOOL;
+    fn IsIconic(h_wnd: HWND) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -2028,6 +2042,35 @@ unsafe extern "system" fn retro_wnd_proc(
             }
             return 0;
         }
+        WM_COPYDATA => {
+            if l_param != 0 {
+                let cds = unsafe { &*(l_param as *const CopyDataStruct) };
+                if cds.dw_data == COPYDATA_MAGIC {
+                    unsafe {
+                        if IsIconic(hwnd) != 0 {
+                            ShowWindow(hwnd, SW_RESTORE);
+                        }
+                        SetForegroundWindow(hwnd);
+                    }
+                    if cds.cb_data > 0 && !cds.lp_data.is_null() {
+                        let len = (cds.cb_data as usize).min(2048);
+                        let bytes =
+                            unsafe { std::slice::from_raw_parts(cds.lp_data as *const u8, len) };
+                        let s = crate::win32s_shim::ansi_bytes_to_string(bytes);
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            queue_window_event(
+                                win_id,
+                                event::WindowEvent::DroppedFile(PathBuf::from(trimmed)),
+                            );
+                        }
+                    }
+                    queue_window_event(win_id, event::WindowEvent::Focused(true));
+                    return 1;
+                }
+            }
+            return 0;
+        }
         WM_DROPFILES => {
             let h_drop = w_param as HDROP;
             unsafe {
@@ -2363,6 +2406,47 @@ impl RetroWaveOutEngine {
 impl Drop for RetroWaveOutEngine {
     fn drop(&mut self) {
         self.close_device();
+    }
+}
+
+/// Prüft unter Windows 3.11 (Win32s 1.30c) / Windows 95 / NT 3.51 per `FindWindowA`,
+/// ob bereits eine MOD4WIN32-Instanz läuft, holt sie nach vorn und übergibt optional `file_arg` per `WM_COPYDATA`.
+pub fn try_forward_to_existing_retro_instance(file_arg: Option<&str>) -> bool {
+    unsafe {
+        let existing = FindWindowA(WND_CLASS_NAME.as_ptr(), std::ptr::null());
+        if existing == 0 {
+            return false;
+        }
+        if IsIconic(existing) != 0 {
+            ShowWindow(existing, SW_RESTORE);
+        }
+        SetForegroundWindow(existing);
+
+        let ansi_payload: Vec<u8> = if let Some(arg) = file_arg.filter(|s| !s.trim().is_empty()) {
+            let mut z = crate::win32s_shim::utf8_to_ansi_z(arg);
+            if z.last() == Some(&0) {
+                z.pop();
+            }
+            z
+        } else {
+            Vec::new()
+        };
+        let cds = CopyDataStruct {
+            dw_data: COPYDATA_MAGIC,
+            cb_data: ansi_payload.len() as DWORD,
+            lp_data: if ansi_payload.is_empty() {
+                std::ptr::null()
+            } else {
+                ansi_payload.as_ptr() as *const c_void
+            },
+        };
+        SendMessageA(
+            existing,
+            WM_COPYDATA,
+            0,
+            (&cds as *const CopyDataStruct) as LPARAM,
+        );
+        true
     }
 }
 
