@@ -86,15 +86,22 @@ fn create_idle_module() -> LoadedModule {
 
 fn print_cli_help(bin_name: &str) {
     println!(
+        concat!(
+            "======================================================================\n",
+            "MOD4WIN ",
+            env!("MOD4WIN_DISPLAY_VER"),
+            " (v",
+            env!("CARGO_PKG_VERSION"),
+            ") - 100% Bit-Exact Rust Port (Audio Engine & UI)\n",
+            "======================================================================\n\n",
+            "VERWENDUNG:\n",
+            "  {bin} [<modul_datei>] [OPTIONEN]\n\n",
+            "ALLGEMEINE & UI-OPTIONEN:\n"
+        ),
+        bin = bin_name
+    );
+    println!(
         "\
-======================================================================
-MOD4WIN 3.20 - 100% Bit-Exact Rust Port (Audio Engine & UI)
-======================================================================
-
-VERWENDUNG:
-  {bin} [<modul_datei>] [OPTIONEN]
-
-ALLGEMEINE & UI-OPTIONEN:
   -h, --help                     Zeigt diese Hilfe-Übersicht an und beendet das Programm
   --skin <2.40|modern>           Startet mit dem gewählten UI-Skin
   --cpu-sim <profil>             Historisches CPU-Profil aktivieren:
@@ -742,7 +749,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     } else {
-        println!("Starte MOD4WIN 3.20 ohne Startdatei (bereit für Drag & Drop / Open)...");
+        println!(
+            "Starte {} ohne Startdatei (bereit für Drag & Drop / Open)...",
+            mod4win_rs::APP_TITLE
+        );
         (create_idle_module(), false, 0u32)
     };
     if state_saver_load_failed {
@@ -843,7 +853,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // UI-Shared State vorbereiten
     let mut init_ui_state = UiSharedState::new(
-        if has_initial_module { &mod_name } else { "MOD4WIN 3.20" },
+        if has_initial_module {
+            &mod_name
+        } else {
+            mod4win_rs::APP_TITLE
+        },
         &format!("{:?}", file_type),
         if has_initial_module { num_tracks as usize } else { 0 },
         if has_initial_module { diff_patterns as usize } else { 0 },

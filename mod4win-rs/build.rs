@@ -209,9 +209,208 @@ fn push_res_record(
     }
 }
 
+/// Derives the classic 4-character MOD4WIN retro display version (`"3.20"`, `"3.12"`, `"3.30 Beta 1"`)
+/// deterministically from Cargo's SemVer (`MAJOR.MINOR.PATCH[-PRE]`).
+fn compute_display_version(major: u16, minor: u16, patch: u16, pre: &str) -> String {
+    let base = if patch < 10 {
+        format!("{major}.{minor}{patch}")
+    } else {
+        format!("{major}.{minor}0.{patch}")
+    };
+    if pre.trim().is_empty() {
+        return base;
+    }
+    let norm_pre = pre.trim();
+    let pretty_pre = if let Some(rest) = norm_pre.strip_prefix("beta.") {
+        format!("Beta {rest}")
+    } else if norm_pre.eq_ignore_ascii_case("beta") {
+        "Beta".to_string()
+    } else if let Some(rest) = norm_pre.strip_prefix("rc.") {
+        format!("RC {rest}")
+    } else {
+        norm_pre.to_string()
+    };
+    format!("{base} {pretty_pre}")
+}
+
+/// Replaces `{{VERSION}}` placeholders and normalizes `"MOD4WIN X.YY"` document/banner headers
+/// in `help_*.html` during compression without altering historical `"Version X.YY"` changelog lines.
+fn inject_help_version(raw_html: &[u8], display_ver: &str) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(raw_html) else {
+        return raw_html.to_vec();
+    };
+    let target_app = format!("MOD4WIN {display_ver}");
+    let expanded = text.replace("{{VERSION}}", display_ver);
+
+    // Also normalize any `"MOD4WIN 3.XX"` occurrences (e.g. `3.00`..`3.99`) to `target_app`
+    // while leaving `"MOD4WIN 2.xx"` historical references untouched!
+    let bytes = expanded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() + 64);
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 12 <= bytes.len()
+            && &bytes[i..i + 8] == b"MOD4WIN "
+            && bytes[i + 8].is_ascii_digit()
+            && bytes[i + 8] >= b'3'
+            && bytes[i + 9] == b'.'
+            && bytes[i + 10].is_ascii_digit()
+            && bytes[i + 11].is_ascii_digit()
+        {
+            out.extend_from_slice(target_app.as_bytes());
+            i += 12;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn push_utf16_nul(buf: &mut Vec<u8>, s: &str) {
+    for u in s.encode_utf16() {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u16.to_le_bytes());
+}
+
+fn align4(buf: &mut Vec<u8>) {
+    while !buf.len().is_multiple_of(4) {
+        buf.push(0);
+    }
+}
+
+fn build_ver_string_entry(key: &str, val: &str) -> Vec<u8> {
+    let mut b = Vec::with_capacity(64);
+    b.extend_from_slice(&0u16.to_le_bytes()); // wLength placeholder
+    let val_words = (val.encode_utf16().count() + 1) as u16;
+    b.extend_from_slice(&val_words.to_le_bytes()); // wValueLength (in WCHARs)
+    b.extend_from_slice(&1u16.to_le_bytes()); // wType = 1 (text)
+    push_utf16_nul(&mut b, key);
+    align4(&mut b);
+    push_utf16_nul(&mut b, val);
+    let len = b.len() as u16;
+    b[0..2].copy_from_slice(&len.to_le_bytes());
+    b
+}
+
+/// Builds a standard Win32 `VS_VERSION_INFO` (`RT_VERSION = 16`, ID `1`) binary resource.
+fn build_vs_version_info(major: u16, minor: u16, patch: u16, display_ver: &str, semver: &str) -> Vec<u8> {
+    let mut root = Vec::with_capacity(512);
+    root.extend_from_slice(&0u16.to_le_bytes()); // wLength placeholder
+    root.extend_from_slice(&52u16.to_le_bytes()); // wValueLength = sizeof(VS_FIXEDFILEINFO) = 52
+    root.extend_from_slice(&0u16.to_le_bytes()); // wType = 0 (binary)
+    push_utf16_nul(&mut root, "VS_VERSION_INFO");
+    align4(&mut root);
+
+    // VS_FIXEDFILEINFO (52 bytes)
+    let file_ver_ms: u32 = ((major as u32) << 16) | (minor as u32);
+    let file_ver_ls: u32 = (patch as u32) << 16;
+    root.extend_from_slice(&0xFEEF_04BDu32.to_le_bytes()); // dwSignature
+    root.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // dwStrucVersion (1.0)
+    root.extend_from_slice(&file_ver_ms.to_le_bytes()); // dwFileVersionMS
+    root.extend_from_slice(&file_ver_ls.to_le_bytes()); // dwFileVersionLS
+    root.extend_from_slice(&file_ver_ms.to_le_bytes()); // dwProductVersionMS
+    root.extend_from_slice(&file_ver_ls.to_le_bytes()); // dwProductVersionLS
+    root.extend_from_slice(&0x0000_003Fu32.to_le_bytes()); // dwFileFlagsMask
+    root.extend_from_slice(&0u32.to_le_bytes()); // dwFileFlags
+    root.extend_from_slice(&0x0004_0004u32.to_le_bytes()); // dwFileOS = VOS_NT_WINDOWS32
+    root.extend_from_slice(&0x0000_0001u32.to_le_bytes()); // dwFileType = VFT_APP
+    root.extend_from_slice(&0u32.to_le_bytes()); // dwFileSubtype
+    root.extend_from_slice(&0u32.to_le_bytes()); // dwFileDateMS
+    root.extend_from_slice(&0u32.to_le_bytes()); // dwFileDateLS
+    align4(&mut root);
+
+    // StringTable "040904B0" (US English, Unicode)
+    let mut str_table = Vec::with_capacity(320);
+    str_table.extend_from_slice(&0u16.to_le_bytes()); // wLength
+    str_table.extend_from_slice(&0u16.to_le_bytes()); // wValueLength = 0
+    str_table.extend_from_slice(&1u16.to_le_bytes()); // wType = 1
+    push_utf16_nul(&mut str_table, "040904B0");
+    align4(&mut str_table);
+
+    let prod_ver_str = format!("MOD4WIN {display_ver} (v{semver})");
+    let entries = [
+        ("CompanyName", "Kay Bruns / MOD4WIN Open-Source Port"),
+        ("FileDescription", "MOD4WIN Bit-Exact Tracker Player"),
+        ("FileVersion", semver),
+        ("InternalName", "mod4win-rs"),
+        ("LegalCopyright", "Original (c) 1994-1996 Kay Bruns; Rust Port 2026"),
+        ("OriginalFilename", "mod4win.exe"),
+        ("ProductName", "MOD4WIN"),
+        ("ProductVersion", prod_ver_str.as_str()),
+    ];
+    for (k, v) in entries {
+        align4(&mut str_table);
+        str_table.extend_from_slice(&build_ver_string_entry(k, v));
+    }
+    let st_len = str_table.len() as u16;
+    str_table[0..2].copy_from_slice(&st_len.to_le_bytes());
+
+    // StringFileInfo wrapper
+    let mut sfi = Vec::with_capacity(str_table.len() + 40);
+    sfi.extend_from_slice(&0u16.to_le_bytes());
+    sfi.extend_from_slice(&0u16.to_le_bytes());
+    sfi.extend_from_slice(&1u16.to_le_bytes());
+    push_utf16_nul(&mut sfi, "StringFileInfo");
+    align4(&mut sfi);
+    sfi.extend_from_slice(&str_table);
+    let sfi_len = sfi.len() as u16;
+    sfi[0..2].copy_from_slice(&sfi_len.to_le_bytes());
+
+    root.extend_from_slice(&sfi);
+    align4(&mut root);
+
+    // VarFileInfo + Translation (0x0409, 1200)
+    let mut var_entry = Vec::with_capacity(36);
+    var_entry.extend_from_slice(&0u16.to_le_bytes());
+    var_entry.extend_from_slice(&4u16.to_le_bytes()); // 4 bytes
+    var_entry.extend_from_slice(&0u16.to_le_bytes()); // binary
+    push_utf16_nul(&mut var_entry, "Translation");
+    align4(&mut var_entry);
+    var_entry.extend_from_slice(&0x0409u16.to_le_bytes());
+    var_entry.extend_from_slice(&1200u16.to_le_bytes());
+    let ve_len = var_entry.len() as u16;
+    var_entry[0..2].copy_from_slice(&ve_len.to_le_bytes());
+
+    let mut vfi = Vec::with_capacity(64);
+    vfi.extend_from_slice(&0u16.to_le_bytes());
+    vfi.extend_from_slice(&0u16.to_le_bytes());
+    vfi.extend_from_slice(&1u16.to_le_bytes());
+    push_utf16_nul(&mut vfi, "VarFileInfo");
+    align4(&mut vfi);
+    vfi.extend_from_slice(&var_entry);
+    let vfi_len = vfi.len() as u16;
+    vfi[0..2].copy_from_slice(&vfi_len.to_le_bytes());
+
+    root.extend_from_slice(&vfi);
+    let root_len = root.len() as u16;
+    root[0..2].copy_from_slice(&root_len.to_le_bytes());
+    root
+}
+
 fn main() {
+    println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=assets/MOD4WIN.ico");
     println!("cargo:rerun-if-changed=help");
+
+    let semver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "3.2.0".to_string());
+    let major: u16 = env::var("CARGO_PKG_VERSION_MAJOR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3);
+    let minor: u16 = env::var("CARGO_PKG_VERSION_MINOR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    let patch: u16 = env::var("CARGO_PKG_VERSION_PATCH")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let pre = env::var("CARGO_PKG_VERSION_PRE").unwrap_or_default();
+
+    let display_ver = compute_display_version(major, minor, patch, &pre);
+    println!("cargo:rustc-env=MOD4WIN_DISPLAY_VER={display_ver}");
+    println!("cargo:rustc-env=MOD4WIN_APP_TITLE=MOD4WIN {display_ver}");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -245,8 +444,9 @@ fn main() {
             }
         }
 
-        let html_bytes = fs::read(&src_path)
+        let raw_html = fs::read(&src_path)
             .unwrap_or_else(|e| panic!("Failed to read {}: {}", src_path.display(), e));
+        let html_bytes = inject_help_version(&raw_html, &display_ver);
         let compressed = deflate_compress_fixed(&html_bytes);
         let out_path = out_dir.join(format!("help_{}.deflate", lang));
         fs::write(&out_path, &compressed)
@@ -361,6 +561,10 @@ fn main() {
 
     // 3. RT_GROUP_ICON = 14, Name Ordinal = 1 (Main EXE icon)
     push_res_record(&mut res, 14, 1, 0x1030, 0x0409, &grp_data);
+
+    // 4. RT_VERSION = 16, Name Ordinal = 1 (Win32 VS_VERSION_INFO derived from Cargo.toml)
+    let ver_info = build_vs_version_info(major, minor, patch, &display_ver, &semver);
+    push_res_record(&mut res, 16, 1, 0x0030, 0x0409, &ver_info);
 
     let res_path = out_dir.join("mod4win_icon.res");
     if fs::write(&res_path, &res).is_ok() {

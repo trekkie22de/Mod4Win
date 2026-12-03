@@ -128,7 +128,8 @@ pub fn run_single_ido_diff_in_memory(
     );
     let _ = writeln!(
         report,
-        "MOD4WIN 3.00 Direct-to-Disk Diagnose-Suite (--diff-suite)"
+        "{} Direct-to-Disk Diagnose-Suite (--diff-suite)",
+        crate::APP_TITLE
     );
     let _ = writeln!(
         report,
@@ -202,7 +203,10 @@ pub fn run_diff_suite(
     ffmpeg_bin_arg: Option<&str>,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     println!("\n======================================================================");
-    println!("MOD4WIN 3.00 Direct-to-Disk Diagnose-Suite (--diff-suite)");
+    println!(
+        "{} Direct-to-Disk Diagnose-Suite (--diff-suite)",
+        crate::APP_TITLE
+    );
     println!("======================================================================");
 
     let is_it = loaded_module.state.mi.file_type == ModType::IT;

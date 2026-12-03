@@ -1292,7 +1292,7 @@ pub fn run_batch_m4w_diff(opts: &BatchM4wDiffOptions) -> Result<(), Box<dyn std:
     let max_wav_size_bytes = opts.max_wav_mb.saturating_mul(1024 * 1024);
 
     println!("\n======================================================================");
-    println!("MOD4WIN 3.0 Automatisierte Multi-Core Diff-Suite (--batch-diff)");
+    println!("{} Automatisierte Multi-Core Diff-Suite (--batch-diff)", crate::APP_TITLE);
     println!("======================================================================");
     println!(
         "Quellpfad:    {} ({} Module entdeckt)",
@@ -3101,7 +3101,10 @@ pub fn run_batch_ffmpeg_diff(
         .min(candidates.len().max(1));
 
     println!("\n======================================================================");
-    println!("MOD4WIN 3.0 Multi-Core FFmpeg (libopenmpt) Diff-Suite (--batch-ffmpeg-diff)");
+    println!(
+        "{} Multi-Core FFmpeg (libopenmpt) Diff-Suite (--batch-ffmpeg-diff)",
+        crate::APP_TITLE
+    );
     println!("======================================================================");
     println!(
         "Zielpfad:    {} ({} Module entdeckt)",

@@ -158,7 +158,9 @@ impl LocaleCatalog {
                     format!(" {}", trimmed_val)
                 } else {
                     trimmed_val.to_string()
-                };
+                }
+                .replace("{{VERSION}}", crate::APP_DISPLAY_VER)
+                .replace("{{SEMVER}}", crate::APP_SEMVER);
 
                 let full_key = if current_section.is_empty() {
                     key_part
@@ -376,5 +378,17 @@ mod tests {
             de.tr_fmt("Info", "summary_line1", "{0} channel {1} module with {2} instruments", &["20", "FT2", "12"]),
             "20-Kanal FT2-Modul mit 12 Instrumenten"
         );
+
+        // Single-Source-of-Truth Versionsprüfung (`Cargo.toml` SemVer <-> Retro `X.YZ` Anzeige)
+        assert_eq!(de.tr("win", "main_title"), crate::APP_TITLE);
+        assert_eq!(en.tr("win", "main_title"), crate::APP_TITLE);
+        assert_eq!(en.tr("win", "setup_title"), crate::APP_SETUP_TITLE);
+        assert_eq!(en.tr("win", "about_title"), crate::APP_ABOUT_TITLE);
+        for v in de.entries.values().chain(en.entries.values()) {
+            assert!(
+                !v.contains("{{VERSION}}") && !v.contains("{{SEMVER}}"),
+                "Unexpanded version placeholder in catalog: {v}"
+            );
+        }
     }
 }

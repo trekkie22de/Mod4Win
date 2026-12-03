@@ -841,7 +841,7 @@ impl Mod4WinApp {
             dh,
             22,
             4,
-            "MOD4WIN 3.20 Open Files",
+            crate::APP_OPEN_TITLE,
             [0, 0, 0, 255],
         );
         self.assets

@@ -2615,7 +2615,7 @@ impl Mod4WinApp {
                             self.locale.tr_or("win", "mini_title", "MOD4WIN Mini-Status").to_string(),
                         );
                     } else {
-                        return (w, h, "MOD4WIN 3.20".to_string());
+                        return (w, h, crate::APP_TITLE.to_string());
                     }
                 }
                 WindowKind::ModuleInfo | WindowKind::InstrumentInfo => {
@@ -2632,7 +2632,7 @@ impl Mod4WinApp {
                     return (w, h, "[13] MOD4WIN Setup".to_string());
                 }
                 WindowKind::About => {
-                    return (w, h, "[5] About MOD4WIN 3.20".to_string());
+                    return (w, h, crate::APP_ABOUT_MODERN_TITLE.to_string());
                 }
                 _ => {}
             }
@@ -2649,14 +2649,14 @@ impl Mod4WinApp {
                     (
                         w,
                         h,
-                        self.locale.tr_or("win", "main_title", "MOD4WIN 3.20").to_string(),
+                        self.locale.tr_or("win", "main_title", crate::APP_TITLE).to_string(),
                     )
                 }
             }
             WindowKind::ModuleInfo => (
                 w,
                 h,
-                self.locale.tr_or("win", "info_title", "MOD4WIN 3.20 Module Info").to_string(),
+                self.locale.tr_or("win", "info_title", crate::APP_INFO_TITLE).to_string(),
             ),
             WindowKind::InstrumentInfo => (
                 w,
@@ -2686,7 +2686,7 @@ impl Mod4WinApp {
             WindowKind::SetupDialog => (
                 w,
                 h,
-                self.locale.tr_or("win", "setup_title", "MOD4WIN 3.20 Setup").to_string(),
+                self.locale.tr_or("win", "setup_title", crate::APP_SETUP_TITLE).to_string(),
             ),
             WindowKind::WavAskDialog => (
                 w,
@@ -2720,7 +2720,7 @@ impl Mod4WinApp {
             WindowKind::About => (
                 w,
                 h,
-                self.locale.tr_or("win", "about_title", "MOD4WIN 3.20 About").to_string(),
+                self.locale.tr_or("win", "about_title", crate::APP_ABOUT_TITLE).to_string(),
             ),
             WindowKind::HelpViewer => (
                 w,
