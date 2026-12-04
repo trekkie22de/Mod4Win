@@ -148,8 +148,7 @@ pub struct RiscCore {
     pub flag_c: u8,
     pub flag_n: u8,
 
-    pub reg_bank_0: [u32; 32],
-    pub reg_bank_1: [u32; 32],
+    pub regs: [[u32; 32]; 2],
     pub active_bank: u8, // 0 or 1
 
     pub flags_retire_delay: u8,
@@ -184,8 +183,7 @@ impl RiscCore {
             flag_z: 0,
             flag_c: 0,
             flag_n: 0,
-            reg_bank_0: [0; 32],
-            reg_bank_1: [0; 32],
+            regs: [[0; 32]; 2],
             active_bank: 0,
             flags_retire_delay: 0,
             irq_recheck_pending: false,
@@ -221,8 +219,7 @@ impl RiscCore {
         self.flag_z = 0;
         self.flag_c = 0;
         self.flag_n = 0;
-        self.reg_bank_0 = [0; 32];
-        self.reg_bank_1 = [0; 32];
+        self.regs = [[0; 32]; 2];
         self.active_bank = 0;
         self.flags_retire_delay = 0;
         self.irq_recheck_pending = false;
@@ -264,40 +261,24 @@ impl RiscCore {
         self.active_bank = bank;
     }
 
-    #[inline]
+    #[inline(always)]
     fn get_reg(&self, idx: usize) -> u32 {
-        if self.active_bank == 0 {
-            self.reg_bank_0[idx & 31]
-        } else {
-            self.reg_bank_1[idx & 31]
-        }
+        self.regs[(self.active_bank & 1) as usize][idx & 31]
     }
 
-    #[inline]
+    #[inline(always)]
     fn set_reg(&mut self, idx: usize, val: u32) {
-        if self.active_bank == 0 {
-            self.reg_bank_0[idx & 31] = val;
-        } else {
-            self.reg_bank_1[idx & 31] = val;
-        }
+        self.regs[(self.active_bank & 1) as usize][idx & 31] = val;
     }
 
-    #[inline]
+    #[inline(always)]
     fn get_alt_reg(&self, idx: usize) -> u32 {
-        if self.active_bank == 0 {
-            self.reg_bank_1[idx & 31]
-        } else {
-            self.reg_bank_0[idx & 31]
-        }
+        self.regs[((self.active_bank & 1) ^ 1) as usize][idx & 31]
     }
 
-    #[inline]
+    #[inline(always)]
     fn set_alt_reg(&mut self, idx: usize, val: u32) {
-        if self.active_bank == 0 {
-            self.reg_bank_1[idx & 31] = val;
-        } else {
-            self.reg_bank_0[idx & 31] = val;
-        }
+        self.regs[((self.active_bank & 1) ^ 1) as usize][idx & 31] = val;
     }
 
     #[inline]
@@ -366,11 +347,7 @@ impl RiscCore {
     pub fn mmio_read_u32(&mut self, addr: u32, bus: &mut impl RiscBus, who: BusMaster) -> u32 {
         if self.kind == RiscKind::Gpu && (0x00F0_2000..=0x00F0_20FF).contains(&addr) {
             let reg = ((addr & 0xFC) >> 2) as usize;
-            return if reg < 32 {
-                self.reg_bank_0[reg]
-            } else {
-                self.reg_bank_1[reg - 32]
-            };
+            return self.regs[(reg >> 5) & 1][reg & 31];
         }
         if addr >= self.ram_base && addr <= self.ram_base + self.ram_size - 4 {
             let off = (addr - self.ram_base) as usize;
@@ -678,6 +655,8 @@ impl RiscCore {
         }
         self.release_timeslice = false;
 
+        let mut check_spin = true;
+
         while cycles > 0 && self.is_running() {
             if self.kind == RiscKind::Dsp
                 && self.irq_recheck_pending
@@ -688,44 +667,191 @@ impl RiscCore {
             }
 
             // PC escape guard outside valid RAM/ROM/local-SRAM
-            if !(self.pc <= 0x00E3_FFFF
-                || (self.pc >= self.ram_base && self.pc < self.ram_base + self.ram_size))
-            {
+            let local_off = self.pc.wrapping_sub(self.ram_base);
+            let in_local_sram = local_off < self.ram_size;
+            if !in_local_sram && self.pc > 0x00E3_FFFF {
                 break;
             }
 
             let pc_this = self.pc;
-            let opcode = self.fetch_opcode(pc_this, bus);
-            self.pc = self.pc.wrapping_add(2);
+            let opcode = if in_local_sram && local_off < self.ram_size - 1 {
+                self.local_read_u16(bus, local_off as usize)
+            } else {
+                let who = self.bus_master();
+                self.mmio_read_u16(pc_this, bus, who)
+            };
+            self.pc = pc_this.wrapping_add(2);
 
-            let index = (opcode >> 10) as u8;
-            let imm1 = ((opcode >> 5) & 0x1F) as usize;
-            let imm2 = (opcode & 0x1F) as usize;
+            let mut index = (opcode >> 10) as u8;
+            let mut imm1 = ((opcode >> 5) & 0x1F) as usize;
+            let mut imm2 = (opcode & 0x1F) as usize;
 
-            // Exact cycle-skip fast-path for canonical Jaguar RISC interrupt-wait spin loops:
-            // `JR T, -2; NOP` (`0xD7E0, 0xE400`) or `JUMP T, (Rm); NOP` where `Rm == pc_this`.
-            // Modifies zero registers, zero flags, and zero memory until an external IRQ arrives.
-            if self.flags_retire_delay == 0
-                && !self.irq_recheck_pending
-                && !self.in_delay_slot
-                && imm2 == 0
-                && ((index == 53 && imm1 == 0x1F)
-                    || (index == 52 && self.get_reg(imm1) == pc_this))
-                && (self.fetch_opcode(self.pc, bus) >> 10) == 57
-            {
-                self.pc = pc_this;
-                break;
+            // Only probe idle-wait patterns on `exec()` entry or right after a backward/indirect branch!
+            if check_spin {
+                check_spin = false;
+                if self.flags_retire_delay == 0 && !self.irq_recheck_pending && !self.in_delay_slot
+                {
+                    if imm2 == 0
+                        && ((index == 53 && imm1 == 0x1F)
+                            || (index == 52 && self.get_reg(imm1) == pc_this))
+                        && (self.fetch_opcode(self.pc, bus) >> 10) == 57
+                    {
+                        self.pc = pc_this;
+                        break;
+                    }
+
+                    if in_local_sram && local_off + 8 <= self.ram_size {
+                        let off = local_off as usize;
+                        if cycles >= 2
+                            && (((index == 10 || index == 9) && imm1 == imm2)
+                                || index == 30
+                                || index == 31
+                                || index == 13)
+                        {
+                            let op1 = self.local_read_u16(bus, off + 2);
+                            let op2 = self.local_read_u16(bus, off + 4);
+                            if (op1 & 0xFFE0) == 0xD7C0 && (op2 >> 10) == 57 {
+                                self.exec_non_branch(index, imm1, imm2, bus);
+                                cycles -= 1;
+                                if branch_condition(
+                                    (op1 & 0x1F) as u32,
+                                    self.flag_n,
+                                    self.flag_c,
+                                    self.flag_z,
+                                ) {
+                                    self.pc = if (cycles & 1) != 0 {
+                                        pc_this
+                                    } else {
+                                        pc_this.wrapping_add(2)
+                                    };
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+
+                        if cycles >= 3 && index == 30 && imm1 != imm2 {
+                            let w1 = self.local_read_u16(bus, off + 2);
+                            let w2 = self.local_read_u16(bus, off + 4);
+                            let w3 = self.local_read_u16(bus, off + 6);
+                            let rc = (w3 & 31) as usize;
+                            let ds_ok = (w3 >> 10) == 57
+                                || ((w3 >> 10) == 3 && rc != imm1 && rc != imm2);
+                            if (w1 >> 10) == 37
+                                && ((w1 & 31) as usize) == imm2
+                                && w2 == 0xD7A2
+                                && ds_ok
+                            {
+                                let rm_val = self.get_reg(imm1);
+                                let ra = ((w1 >> 5) & 31) as usize;
+                                if self.get_reg(imm2) == rm_val && self.get_alt_reg(ra) == rm_val {
+                                    let iters = (cycles as u32) / 3;
+                                    self.flag_z = 1;
+                                    self.flag_n = 0;
+                                    self.flag_c = 0;
+                                    if (w3 >> 10) == 3 {
+                                        let step = CONVERT_ZERO[((w3 >> 5) & 31) as usize];
+                                        self.set_reg(
+                                            rc,
+                                            self.get_reg(rc).wrapping_add(iters.wrapping_mul(step)),
+                                        );
+                                    }
+                                    cycles -= (iters * 3) as i32;
+                                    if cycles == 0 {
+                                        self.pc = pc_this;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
-            self.exec_opcode(index, imm1, imm2, bus);
-            cycles -= 1;
+            // Single-copy dispatch (delay slot reuses the exact same jump table -> half the L1 I-cache footprint!)
+            loop {
+                match index {
+                    52 => {
+                        if branch_condition(imm2 as u32, self.flag_n, self.flag_c, self.flag_z) {
+                            let target = self.get_reg(imm1);
+                            if self.in_delay_slot {
+                                self.ds_branch_target = target;
+                                break;
+                            }
+                            if self.flags_retire_delay > 0 {
+                                self.flags_retire_delay = 0;
+                                self.update_register_banks();
+                            }
+                            let ds_op = self.fetch_opcode(self.pc, bus);
+                            self.pc = self.pc.wrapping_add(2);
+                            self.in_delay_slot = true;
+                            self.ds_branch_target = target;
+                            self.ds_irq_dispatched = false;
+                            check_spin = true;
+                            index = (ds_op >> 10) as u8;
+                            imm1 = ((ds_op >> 5) & 0x1F) as usize;
+                            imm2 = (ds_op & 0x1F) as usize;
+                            continue;
+                        }
+                        break;
+                    }
+                    53 => {
+                        if branch_condition(imm2 as u32, self.flag_n, self.flag_c, self.flag_z) {
+                            let off = if (imm1 & 0x10) != 0 {
+                                check_spin = true;
+                                (imm1 as i32) | -16
+                            } else {
+                                imm1 as i32
+                            };
+                            let target = self.pc.wrapping_add((off * 2) as u32);
+                            if self.in_delay_slot {
+                                self.ds_branch_target = target;
+                                break;
+                            }
+                            if self.flags_retire_delay > 0 {
+                                self.flags_retire_delay = 0;
+                                self.update_register_banks();
+                            }
+                            let ds_op = self.fetch_opcode(self.pc, bus);
+                            self.pc = self.pc.wrapping_add(2);
+                            self.in_delay_slot = true;
+                            self.ds_branch_target = target;
+                            self.ds_irq_dispatched = false;
+                            index = (ds_op >> 10) as u8;
+                            imm1 = ((ds_op >> 5) & 0x1F) as usize;
+                            imm2 = (ds_op & 0x1F) as usize;
+                            continue;
+                        }
+                        break;
+                    }
+                    _ => {
+                        self.exec_non_branch(index, imm1, imm2, bus);
+                        break;
+                    }
+                }
+            }
 
-            if self.flags_retire_delay > 0 {
+            if self.in_delay_slot {
+                self.in_delay_slot = false;
+                if !self.ds_irq_dispatched {
+                    self.pc = self.ds_branch_target;
+                }
+                if self.flags_retire_delay > 0 || self.irq_recheck_pending {
+                    if self.kind == RiscKind::Gpu {
+                        self.retire_flags(bus);
+                    } else if self.flags_retire_delay > 0 {
+                        self.flags_retire_delay = 0;
+                        self.update_register_banks();
+                    }
+                }
+            } else if self.flags_retire_delay > 0 {
                 self.flags_retire_delay -= 1;
                 if self.flags_retire_delay == 0 {
                     self.retire_flags(bus);
                 }
             }
+
+            cycles -= 1;
 
             if (self.control & 0x08) != 0 || self.release_timeslice {
                 break;
@@ -751,44 +877,8 @@ impl RiscCore {
         self.flag_c = u8::from(b > a);
     }
 
-    fn exec_branch_target(&mut self, delayed_pc: u32, bus: &mut impl RiscBus) {
-        // Hardware undefined behavior guard: never recurse if a malformed ROM places
-        // a branch instruction inside the delay slot of another branch!
-        if self.in_delay_slot {
-            self.ds_branch_target = delayed_pc;
-            return;
-        }
-        if self.flags_retire_delay > 0 {
-            self.flags_retire_delay = 0;
-            self.update_register_banks();
-        }
-        let ds_op = self.fetch_opcode(self.pc, bus);
-        let ds_idx = (ds_op >> 10) as u8;
-        let ds_imm1 = ((ds_op >> 5) & 0x1F) as usize;
-        let ds_imm2 = (ds_op & 0x1F) as usize;
-        self.pc = self.pc.wrapping_add(2);
-
-        self.in_delay_slot = true;
-        self.ds_branch_target = delayed_pc;
-        self.ds_irq_dispatched = false;
-
-        self.exec_opcode(ds_idx, ds_imm1, ds_imm2, bus);
-
-        self.in_delay_slot = false;
-        if !self.ds_irq_dispatched {
-            self.pc = delayed_pc;
-        }
-        if self.flags_retire_delay > 0 || self.irq_recheck_pending {
-            if self.kind == RiscKind::Gpu {
-                self.retire_flags(bus);
-            } else if self.flags_retire_delay > 0 {
-                self.flags_retire_delay = 0;
-                self.update_register_banks();
-            }
-        }
-    }
-
-    fn exec_opcode(
+    #[inline(always)]
+    fn exec_non_branch(
         &mut self,
         index: u8,
         imm1: usize,
@@ -1172,8 +1262,13 @@ impl RiscCore {
             }
             41 => {
                 // LOAD
-                let rm = self.get_reg(imm1);
-                let val = self.mmio_read_u32(rm & !3, bus, who);
+                let a = self.get_reg(imm1) & !3;
+                let off = a.wrapping_sub(self.ram_base);
+                let val = if off <= self.ram_size - 4 {
+                    self.local_read_u32(bus, off as usize)
+                } else {
+                    self.mmio_read_u32(a, bus, who)
+                };
                 self.set_reg(imm2, val);
             }
             42 => match self.kind {
@@ -1214,12 +1309,12 @@ impl RiscCore {
                     self.get_reg(14)
                 };
                 let addr = base.wrapping_add(CONVERT_ZERO[imm1] << 2);
-                let a = if addr >= self.ram_base && addr < self.ram_base + self.ram_size {
-                    addr & !3
+                let off = addr.wrapping_sub(self.ram_base);
+                let val = if off < self.ram_size {
+                    self.local_read_u32(bus, (off & !3) as usize)
                 } else {
-                    addr
+                    self.mmio_read_u32(addr, bus, who)
                 };
-                let val = self.mmio_read_u32(a, bus, who);
                 self.set_reg(imm2, val);
             }
             44 => {
@@ -1230,12 +1325,12 @@ impl RiscCore {
                     self.get_reg(15)
                 };
                 let addr = base.wrapping_add(CONVERT_ZERO[imm1] << 2);
-                let a = if addr >= self.ram_base && addr < self.ram_base + self.ram_size {
-                    addr & !3
+                let off = addr.wrapping_sub(self.ram_base);
+                let val = if off < self.ram_size {
+                    self.local_read_u32(bus, (off & !3) as usize)
                 } else {
-                    addr
+                    self.mmio_read_u32(addr, bus, who)
                 };
-                let val = self.mmio_read_u32(a, bus, who);
                 self.set_reg(imm2, val);
             }
             45 => {
@@ -1264,14 +1359,13 @@ impl RiscCore {
                 // STORE
                 let rm = self.get_reg(imm1);
                 let rn = self.get_reg(imm2);
-                let a = if self.kind == RiscKind::Dsp
-                    || (rm >= self.ram_base && rm < self.ram_base + self.ram_size)
-                {
-                    rm & !3
+                let off = rm.wrapping_sub(self.ram_base);
+                if off < self.ram_size {
+                    self.local_write_u32(bus, (off & !3) as usize, rn);
                 } else {
-                    rm
-                };
-                self.mmio_write_u32(a, rn, bus, who);
+                    let a = if self.kind == RiscKind::Dsp { rm & !3 } else { rm };
+                    self.mmio_write_u32(a, rn, bus, who);
+                }
             }
             48 => match self.kind {
                 RiscKind::Gpu => {
@@ -1298,12 +1392,12 @@ impl RiscCore {
                 };
                 let addr = base.wrapping_add(CONVERT_ZERO[imm1] << 2);
                 let rn = self.get_reg(imm2);
-                let a = if addr >= self.ram_base && addr < self.ram_base + self.ram_size {
-                    addr & !3
+                let off = addr.wrapping_sub(self.ram_base);
+                if off < self.ram_size {
+                    self.local_write_u32(bus, (off & !3) as usize, rn);
                 } else {
-                    addr
-                };
-                self.mmio_write_u32(a, rn, bus, who);
+                    self.mmio_write_u32(addr, rn, bus, who);
+                }
             }
             50 => {
                 // STORE (R15 + n)
@@ -1314,56 +1408,38 @@ impl RiscCore {
                 };
                 let addr = base.wrapping_add(CONVERT_ZERO[imm1] << 2);
                 let rn = self.get_reg(imm2);
-                let a = if addr >= self.ram_base && addr < self.ram_base + self.ram_size {
-                    addr & !3
+                let off = addr.wrapping_sub(self.ram_base);
+                if off < self.ram_size {
+                    self.local_write_u32(bus, (off & !3) as usize, rn);
                 } else {
-                    addr
-                };
-                self.mmio_write_u32(a, rn, bus, who);
+                    self.mmio_write_u32(addr, rn, bus, who);
+                }
             }
             51 => {
                 // MOVE PC, Rn
                 self.set_reg(imm2, self.pc.wrapping_sub(2));
             }
-            52 => {
-                // JUMP cc, (Rm)
-                if branch_condition(imm2 as u32, self.flag_n, self.flag_c, self.flag_z) {
-                    let target = self.get_reg(imm1);
-                    self.exec_branch_target(target, bus);
-                }
-            }
-            53 => {
-                // JR cc, offset
-                if branch_condition(imm2 as u32, self.flag_n, self.flag_c, self.flag_z) {
-                    let off = if (imm1 & 0x10) != 0 {
-                        (imm1 as i32) | -16
-                    } else {
-                        imm1 as i32
-                    };
-                    let target = self.pc.wrapping_add((off * 2) as u32);
-                    self.exec_branch_target(target, bus);
-                }
-            }
             54 => {
                 // MMULT (systolic matrix multiply — vector always in secondary bank 1!)
                 let count = (self.matrix_control & 0x0F) as usize;
                 let col_step = (self.matrix_control & 0x10) != 0;
-                let mut addr = self.ram_base | (self.matrix_ptr & 0x0FFC);
+                let mut m_off = (self.matrix_ptr & 0x0FFC) as usize;
+                let step = if col_step { 4 * count } else { 4 };
                 let mut accum: i64 = 0;
+                let ram = bus.local_ram(self.kind);
                 for i in 0..count {
                     let vreg = (imm1 + (i >> 1)) & 31;
-                    let packed = self.reg_bank_1[vreg];
+                    let packed = self.regs[1][vreg];
                     let a = if (i & 1) != 0 {
                         ((packed >> 16) as i16) as i64
                     } else {
                         (packed as i16) as i64
                     };
-                    let b = (self.mmio_read_u16(addr + 2, bus, who) as i16) as i64;
+                    let b = (u16::from_be_bytes([ram[m_off + 2], ram[m_off + 3]]) as i16) as i64;
                     accum += a * b;
-                    let step = if col_step { (4 * count) as u32 } else { 4 };
-                    addr = self.ram_base | ((addr + step) & 0x0FFC);
+                    m_off = (m_off + step) & 0x0FFC;
                 }
-                self.matrix_ptr = addr;
+                self.matrix_ptr = self.ram_base | (m_off as u32);
                 let res = accum as i32 as u32;
                 self.set_zn(res);
                 self.set_reg(imm2, res);
@@ -1399,54 +1475,50 @@ impl RiscCore {
             58 => {
                 // LOAD (R14 + Rm)
                 let addr = self.get_reg(14).wrapping_add(self.get_reg(imm1));
-                let a = if self.kind == RiscKind::Dsp
-                    || (addr >= self.ram_base && addr < self.ram_base + self.ram_size)
-                {
-                    addr & !3
+                let off = addr.wrapping_sub(self.ram_base);
+                let val = if off < self.ram_size {
+                    self.local_read_u32(bus, (off & !3) as usize)
                 } else {
-                    addr
+                    let a = if self.kind == RiscKind::Dsp { addr & !3 } else { addr };
+                    self.mmio_read_u32(a, bus, who)
                 };
-                let val = self.mmio_read_u32(a, bus, who);
                 self.set_reg(imm2, val);
             }
             59 => {
                 // LOAD (R15 + Rm)
                 let addr = self.get_reg(15).wrapping_add(self.get_reg(imm1));
-                let a = if self.kind == RiscKind::Dsp
-                    || (addr >= self.ram_base && addr < self.ram_base + self.ram_size)
-                {
-                    addr & !3
+                let off = addr.wrapping_sub(self.ram_base);
+                let val = if off < self.ram_size {
+                    self.local_read_u32(bus, (off & !3) as usize)
                 } else {
-                    addr
+                    let a = if self.kind == RiscKind::Dsp { addr & !3 } else { addr };
+                    self.mmio_read_u32(a, bus, who)
                 };
-                let val = self.mmio_read_u32(a, bus, who);
                 self.set_reg(imm2, val);
             }
             60 => {
                 // STORE (R14 + Rm)
                 let addr = self.get_reg(14).wrapping_add(self.get_reg(imm1));
                 let rn = self.get_reg(imm2);
-                let a = if self.kind == RiscKind::Dsp
-                    || (addr >= self.ram_base && addr < self.ram_base + self.ram_size)
-                {
-                    addr & !3
+                let off = addr.wrapping_sub(self.ram_base);
+                if off < self.ram_size {
+                    self.local_write_u32(bus, (off & !3) as usize, rn);
                 } else {
-                    addr
-                };
-                self.mmio_write_u32(a, rn, bus, who);
+                    let a = if self.kind == RiscKind::Dsp { addr & !3 } else { addr };
+                    self.mmio_write_u32(a, rn, bus, who);
+                }
             }
             61 => {
                 // STORE (R15 + Rm)
                 let addr = self.get_reg(15).wrapping_add(self.get_reg(imm1));
                 let rn = self.get_reg(imm2);
-                let a = if self.kind == RiscKind::Dsp
-                    || (addr >= self.ram_base && addr < self.ram_base + self.ram_size)
-                {
-                    addr & !3
+                let off = addr.wrapping_sub(self.ram_base);
+                if off < self.ram_size {
+                    self.local_write_u32(bus, (off & !3) as usize, rn);
                 } else {
-                    addr
-                };
-                self.mmio_write_u32(a, rn, bus, who);
+                    let a = if self.kind == RiscKind::Dsp { addr & !3 } else { addr };
+                    self.mmio_write_u32(a, rn, bus, who);
+                }
             }
             62 => {
                 if self.kind == RiscKind::Gpu {

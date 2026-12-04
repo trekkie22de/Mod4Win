@@ -405,10 +405,16 @@ impl JaguarWorker {
                     auto_cycle_frames += 1;
                     if auto_cycle_frames >= 600 {
                         auto_cycle_frames = 0;
+                        // Cycle strictly through the 72 music-reactive VLM-1 presets (Banks 1-8,
+                        // effects 1-9), skipping non-audio Bank 9 (ambient/starfields) and Secret
+                        // Bank 10 (procedural). Both remain manually selectable anytime.
                         let (cb, cs) = vm.current_bank_and_effect();
-                        let total = if cb >= 9 { 90i32 } else { 81i32 };
-                        let flat = (cb as i32) * 9 + ((cs as i32) - 1);
-                        let next = (flat + 1).rem_euclid(total);
+                        let next = if cb >= 8 {
+                            0
+                        } else {
+                            let flat = (cb as i32) * 9 + ((cs as i32) - 1);
+                            (flat + 1).rem_euclid(72)
+                        };
                         vm.select_preset((next / 9) as usize, ((next % 9) + 1) as usize);
                     }
                 }

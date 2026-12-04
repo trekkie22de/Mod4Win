@@ -51,8 +51,11 @@ pub const IRQ_OPFLAG: u8 = 2;
 pub const IRQ_TIMER: u8 = 3;
 pub const IRQ_DSP: u8 = 4;
 
-const DEFAULT_LEFT_VISIBLE_HC: i32 = 125;
-const DEFAULT_RIGHT_VISIBLE_HC: i32 = 1534;
+// Centered on `HC = 859` (`span = 1408 / 4 = 352 px`) so Jeff Minter's `384`-pixel VLM-1
+// split canvas (`x = -8..183` + `x = 184..375`, symmetry axis `lbuf[184]` at `HDB1 = 123`)
+// maps `lbuf[184]` to `184 - 8 = 176 = 352 / 2` (exact horizontal center on 4:3 & windowed)!
+const DEFAULT_LEFT_VISIBLE_HC: i32 = 155;
+const DEFAULT_RIGHT_VISIBLE_HC: i32 = 1563;
 const DEFAULT_TOP_VISIBLE_VC: u16 = 31;
 const DEFAULT_BOTTOM_VISIBLE_VC: u16 = 511;
 
@@ -582,12 +585,14 @@ impl TomVideo {
 
     fn right_visible_hc(&self) -> i32 {
         let hde = self.get16(HDE);
+        let hbb = self.get16(HBB);
         let hp = self.get16(HP) & 0x03FF;
         if hde == 0 || hp == 0 {
             return DEFAULT_RIGHT_VISIBLE_HC;
         }
         let hde_hc = self.linear_hc(hde);
-        if hde_hc <= DEFAULT_LEFT_VISIBLE_HC {
+        let hbb_hc = self.linear_hc(hbb);
+        if hde_hc <= DEFAULT_LEFT_VISIBLE_HC || (hbb != 0 && hde_hc >= hbb_hc) {
             DEFAULT_RIGHT_VISIBLE_HC
         } else {
             hde_hc.min(DEFAULT_RIGHT_VISIBLE_HC)

@@ -13,6 +13,74 @@ pub trait BlitBus {
     fn blit_write_u8(&mut self, addr: u32, val: u8);
     fn blit_write_u16(&mut self, addr: u32, val: u16);
     fn blit_write_u32(&mut self, addr: u32, val: u32);
+
+    /// Optional direct mutable view of the 2 MiB Jaguar DRAM (`$000000..$1FFFFF`).
+    #[inline]
+    fn dram_mut(&mut self) -> Option<&mut [u8]> {
+        None
+    }
+}
+
+const DRAM_MASK: usize = 0x001F_FFFF;
+
+struct DramBlitSlice<'a>(&'a mut [u8]);
+
+impl BlitBus for DramBlitSlice<'_> {
+    #[inline(always)]
+    fn blit_read_u8(&mut self, addr: u32) -> u8 {
+        self.0[(addr as usize) & DRAM_MASK]
+    }
+
+    #[inline(always)]
+    fn blit_read_u16(&mut self, addr: u32) -> u16 {
+        let a = (addr as usize) & DRAM_MASK;
+        if a < DRAM_MASK {
+            u16::from_be_bytes([self.0[a], self.0[a + 1]])
+        } else {
+            u16::from_be_bytes([self.0[a], self.0[0]])
+        }
+    }
+
+    #[inline(always)]
+    fn blit_read_u32(&mut self, addr: u32) -> u32 {
+        let a = (addr as usize) & DRAM_MASK;
+        if a <= DRAM_MASK - 3 {
+            u32::from_be_bytes([self.0[a], self.0[a + 1], self.0[a + 2], self.0[a + 3]])
+        } else {
+            ((self.blit_read_u16(addr) as u32) << 16)
+                | (self.blit_read_u16(addr.wrapping_add(2)) as u32)
+        }
+    }
+
+    #[inline(always)]
+    fn blit_write_u8(&mut self, addr: u32, val: u8) {
+        self.0[(addr as usize) & DRAM_MASK] = val;
+    }
+
+    #[inline(always)]
+    fn blit_write_u16(&mut self, addr: u32, val: u16) {
+        let a = (addr as usize) & DRAM_MASK;
+        let b = val.to_be_bytes();
+        if a < DRAM_MASK {
+            self.0[a] = b[0];
+            self.0[a + 1] = b[1];
+        } else {
+            self.0[a] = b[0];
+            self.0[0] = b[1];
+        }
+    }
+
+    #[inline(always)]
+    fn blit_write_u32(&mut self, addr: u32, val: u32) {
+        let a = (addr as usize) & DRAM_MASK;
+        let b = val.to_be_bytes();
+        if a <= DRAM_MASK - 3 {
+            self.0[a..a + 4].copy_from_slice(&b);
+        } else {
+            self.blit_write_u16(addr, (val >> 16) as u16);
+            self.blit_write_u16(addr.wrapping_add(2), val as u16);
+        }
+    }
 }
 
 const A1_BASE: usize = 0x00;
@@ -197,6 +265,32 @@ impl Blitter {
         }
     }
 
+    /// Fast register-only 16-bit write for offsets guaranteed not to trigger `COMMAND` (`0x3A`).
+    #[inline]
+    pub fn write_reg_u16(&mut self, offset: u32, data: u16) {
+        let off = (offset & 0xFF) as usize;
+        if off <= 0x3E && (off & 1) == 0 {
+            let b = data.to_be_bytes();
+            self.ram[off] = b[0];
+            self.ram[off + 1] = b[1];
+        } else {
+            self.write_u8(offset, (data >> 8) as u8);
+            self.write_u8(offset.wrapping_add(1), data as u8);
+        }
+    }
+
+    /// Fast register-only 32-bit write for offsets guaranteed not to trigger `COMMAND` (`0x38..0x3B`).
+    #[inline]
+    pub fn write_reg_u32(&mut self, offset: u32, data: u32) {
+        let off = (offset & 0xFF) as usize;
+        if off <= 0x3C && (off & 3) == 0 {
+            self.ram[off..off + 4].copy_from_slice(&data.to_be_bytes());
+        } else {
+            self.write_reg_u16(offset, (data >> 16) as u16);
+            self.write_reg_u16(offset.wrapping_add(2), data as u16);
+        }
+    }
+
     pub fn write_u16(&mut self, offset: u32, data: u16, bus: &mut impl BlitBus) {
         self.write_u8(offset, (data >> 8) as u8);
         self.write_u8(offset.wrapping_add(1), data as u8);
@@ -292,14 +386,20 @@ impl Blitter {
             .wrapping_add((xu >> 16) & 7)
     }
 
-    #[inline]
+    #[inline(always)]
     fn pixel_offset_16(x: i32, y: i32, width: i32, pitch: i32) -> u32 {
-        let xu = x as u32;
-        let yu = y as u32;
+        let xu = (x as u32) >> 16;
+        let yu = (y as u32) >> 16;
         let w = width as u32;
-        let p = (1 + pitch) as u32;
-        ((((yu >> 16).wrapping_mul(w)).wrapping_add((xu >> 16) & !3)).wrapping_mul(p))
-            .wrapping_add((xu >> 16) & 3)
+        if pitch == 0 {
+            yu.wrapping_mul(w).wrapping_add(xu)
+        } else {
+            let p = (1 + pitch) as u32;
+            yu.wrapping_mul(w)
+                .wrapping_add(xu & !3)
+                .wrapping_mul(p)
+                .wrapping_add(xu & 3)
+        }
     }
 
     #[inline]
@@ -312,7 +412,7 @@ impl Blitter {
             .wrapping_add((xu >> 16) & 1)
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_pixel(
         bus: &mut impl BlitBus,
         base: u32,
@@ -354,7 +454,7 @@ impl Blitter {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn write_pixel(
         bus: &mut impl BlitBus,
         base: u32,
@@ -403,7 +503,7 @@ impl Blitter {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_zdata(
         bus: &mut impl BlitBus,
         base: u32,
@@ -425,7 +525,7 @@ impl Blitter {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn write_zdata(
         bus: &mut impl BlitBus,
         base: u32,
@@ -448,58 +548,52 @@ impl Blitter {
         }
     }
 
-    #[inline]
-    fn read_rdata(&self, r: usize, x: i32, flags: u32, phrase_mode: bool) -> u32 {
+    #[inline(always)]
+    fn eval_rdata(pair: [u32; 2], x: i32, depth: u32, phrase_mode: bool) -> u32 {
         let xu = x as u32;
-        match (flags >> 3) & 7 {
+        match depth {
             0 => {
                 if phrase_mode {
-                    let off = r + (((xu >> 19) & 4) as usize);
-                    (self.reg(off) >> ((xu >> 16) & 0x1F)) & 1
+                    (pair[((xu >> 21) & 1) as usize] >> ((xu >> 16) & 0x1F)) & 1
                 } else {
-                    self.reg(r + 4) & 1
+                    pair[1] & 1
                 }
             }
             1 => {
                 if phrase_mode {
-                    let off = r + (((xu >> 18) & 4) as usize);
                     let sh = ((xu >> 15) & 0x3E) & 0x1F;
-                    (self.reg(off) >> sh) & 3
+                    (pair[((xu >> 20) & 1) as usize] >> sh) & 3
                 } else {
-                    self.reg(r + 4) & 3
+                    pair[1] & 3
                 }
             }
             2 => {
                 if phrase_mode {
-                    let off = r + (((xu >> 17) & 4) as usize);
                     let sh = ((xu >> 14) & 0x1C) & 0x1F;
-                    (self.reg(off) >> sh) & 0x0F
+                    (pair[((xu >> 19) & 1) as usize] >> sh) & 0x0F
                 } else {
-                    self.reg(r + 4) & 0x0F
+                    pair[1] & 0x0F
                 }
             }
             3 => {
                 if phrase_mode {
-                    let off = r + (((xu >> 16) & 4) as usize);
-                    (self.reg(off) >> ((xu >> 13) & 0x18)) & 0xFF
+                    (pair[((xu >> 18) & 1) as usize] >> ((xu >> 13) & 0x18)) & 0xFF
                 } else {
-                    self.reg(r + 4) & 0xFF
+                    pair[1] & 0xFF
                 }
             }
             4 => {
                 if phrase_mode {
-                    let off = r + (((xu >> 15) & 4) as usize);
-                    (self.reg(off) >> ((xu >> 12) & 0x10)) & 0xFFFF
+                    (pair[((xu >> 17) & 1) as usize] >> ((xu >> 12) & 0x10)) & 0xFFFF
                 } else {
-                    self.reg(r + 4) & 0xFFFF
+                    pair[1] & 0xFFFF
                 }
             }
             5 => {
                 if phrase_mode {
-                    let off = r + (((xu >> 14) & 4) as usize);
-                    self.reg(off)
+                    pair[((xu >> 16) & 1) as usize]
                 } else {
-                    self.reg(r + 4)
+                    pair[1]
                 }
             }
             _ => 0,
@@ -507,6 +601,20 @@ impl Blitter {
     }
 
     fn execute_blit(&mut self, cmd: u32, bus: &mut impl BlitBus) {
+        let a1_addr = (self.reg(A1_BASE) & !7) & 0x00FF_FFFF;
+        let a2_addr = (self.reg(A2_BASE) & !7) & 0x00FF_FFFF;
+        if a1_addr < 0x0060_0000
+            && (!((cmd & 0x0000_0005) != 0 || (cmd & 0x0000_0800) != 0) || a2_addr < 0x0060_0000)
+            && let Some(dram) = bus.dram_mut()
+        {
+            let mut fast_bus = DramBlitSlice(dram);
+            self.execute_blit_inner(cmd, &mut fast_bus);
+            return;
+        }
+        self.execute_blit_inner(cmd, bus);
+    }
+
+    fn execute_blit_inner(&mut self, cmd: u32, bus: &mut impl BlitBus) {
         const PITCH_VAL: [i32; 4] = [0, 1, 3, 2];
 
         let a1_flags = self.reg(A1_FLAGS);
@@ -707,6 +815,58 @@ impl Blitter {
 
         let bpp_src = if dsta2 { a1_psize } else { a2_psize };
         let dst_phrase_mode = if dsta2 { a2_phrase_mode } else { a1_phrase_mode };
+        let src_phrase_mode = if dsta2 { a1_phrase_mode } else { a2_phrase_mode };
+        let dst_flags = if dsta2 { a2_flags } else { a1_flags };
+        let src_flags = if dsta2 { a1_flags } else { a2_flags };
+        let dst_depth = (dst_flags >> 3) & 7;
+        let src_depth = (src_flags >> 3) & 7;
+        let dst_addr = if dsta2 { a2_addr } else { a1_addr };
+        let src_addr = if dsta2 { a1_addr } else { a2_addr };
+        let dst_width = if dsta2 { a2_width } else { a1_width };
+        let src_width = if dsta2 { a1_width } else { a2_width };
+        let dst_pitch = if dsta2 { a2_pitch } else { a1_pitch };
+        let src_pitch = if dsta2 { a1_pitch } else { a2_pitch };
+        let dst_zoffs = if dsta2 { a2_zoffs } else { a1_zoffs };
+        let src_zoffs = if dsta2 { a1_zoffs } else { a2_zoffs };
+        let src_fetch_en = if dsta2 { srcen } else { srcen || srcenx };
+
+        let r_srcdata = [self.reg(SRCDATA), self.reg(SRCDATA + 4)];
+        let r_dstdata = [self.reg(DSTDATA), self.reg(DSTDATA + 4)];
+        let r_dstz = [self.reg(DSTZ), self.reg(DSTZ + 4)];
+        let r_srczint = [self.reg(SRCZINT), self.reg(SRCZINT + 4)];
+        let r_patdata = [self.reg(PATTERNDATA), self.reg(PATTERNDATA + 4)];
+
+        let z_cmp_any = z_inf || z_equ || z_sup;
+        let lfu_mode = ((cmd >> 21) & 0x0F) as u8;
+        let need_dstdata = dsten
+            || bkgwren
+            || (dcompen && cmpdst)
+            || (!patdsel && !gourd && (adddsel || (lfu_mode != 0x0 && lfu_mode != 0xC && lfu_mode != 0x3 && lfu_mode != 0xF)));
+        let need_dstz = dstenz || z_cmp_any || (bkgwren && dstwrz);
+        let need_srczint = !gourz && !srcenz && (z_cmp_any || dstwrz || (cmd & 0x0001_C020) != 0);
+
+        let fast_16_2d = dst_depth == 4
+            && (!src_fetch_en || src_depth == 4)
+            && !gourd
+            && !gourz
+            && !srcenz
+            && !dstenz
+            && !dstwrz
+            && !z_cmp_any
+            && !bcompen
+            && !bkgwren;
+        let fast_16_3d_gour = !dsta2
+            && dst_depth == 4
+            && !src_fetch_en
+            && !dsten
+            && gourd
+            && !srcshade
+            && !dcompen
+            && !bcompen
+            && !bkgwren;
+        let zoff_words = (dst_zoffs as u32).wrapping_mul(4);
+        let shade_ia = ((gd_ia >> 16) as u8 as i8) as i32;
+
         let mut colour_index: usize = 0;
         let mut px_phrase: i32 = 0;
         let mut remaining_ops: u64 = 4_194_304;
@@ -721,108 +881,354 @@ impl Blitter {
             }
 
             let mut inner_loop = n_pixels;
+            if fast_16_2d {
+                while inner_loop > 0 {
+                    if remaining_ops == 0 {
+                        break 'outer;
+                    }
+                    remaining_ops -= 1;
+                    inner_loop -= 1;
+
+                    let (src_x, src_y, dst_x, dst_y) = if dsta2 {
+                        (a1_x, a1_y, a2_x, a2_y)
+                    } else {
+                        (a2_x, a2_y, a1_x, a1_y)
+                    };
+                    if dst_phrase_mode && srcshade {
+                        let dxu = dst_x as u32;
+                        colour_index = (3 - ((dxu >> 16) & 3)) as usize;
+                        px_phrase = (dxu >> 18) as i32;
+                    }
+
+                    let mut inhibit = clip_a1 && {
+                        let cx = a1_x >> 16;
+                        let cy = a1_y >> 16;
+                        !(cx >= 0 && cx < a1_clip_x && cy >= 0 && cy < a1_clip_y)
+                    };
+
+                    let srcdata = if src_fetch_en {
+                        let soff = Self::pixel_offset_16(src_x, src_y, src_width, src_pitch);
+                        bus.blit_read_u16(src_addr.wrapping_add(soff << 1)) as u32
+                    } else {
+                        Self::eval_rdata(r_srcdata, src_x, src_depth, src_phrase_mode)
+                    };
+
+                    let dst_off = Self::pixel_offset_16(dst_x, dst_y, dst_width, dst_pitch);
+                    let dstdata = if dsten {
+                        bus.blit_read_u16(dst_addr.wrapping_add(dst_off << 1)) as u32
+                    } else if need_dstdata {
+                        Self::eval_rdata(r_dstdata, dst_x, 4, dst_phrase_mode)
+                    } else {
+                        0
+                    };
+
+                    if dcompen && !inhibit {
+                        if !cmpdst {
+                            if srcdata == 0
+                                || srcdata == Self::eval_rdata(r_patdata, src_x, 4, src_phrase_mode)
+                            {
+                                inhibit = true;
+                            }
+                        } else if dstdata == Self::eval_rdata(r_patdata, dst_x, 4, dst_phrase_mode)
+                        {
+                            inhibit = true;
+                        }
+                    }
+
+                    if !inhibit {
+                        let mut writedata = if patdsel {
+                            Self::eval_rdata(r_patdata, dst_x, 4, dst_phrase_mode)
+                        } else if adddsel {
+                            let mut w = (srcdata & 0xFF) + (dstdata & 0xFF);
+                            if !topben {
+                                let s = ((srcdata & 0xFF) as u8 as i8) as i16;
+                                let d = (dstdata & 0xFF) as i16;
+                                w = (s + d).clamp(0, 0xFF) as u32;
+                            } else {
+                                w &= 0xFF;
+                            }
+                            let nib_lo = (srcdata & 0xF00) + (dstdata & 0xF00);
+                            w |= if !topnen && nib_lo > 0xF00 {
+                                0xF00
+                            } else {
+                                nib_lo & 0xF00
+                            };
+                            w | ((srcdata & 0xF000).wrapping_add(dstdata & 0xF000) & 0xF000)
+                        } else {
+                            match lfu_mode {
+                                0x0 => 0,
+                                0xC => srcdata,
+                                0xA => dstdata,
+                                0x6 => srcdata ^ dstdata,
+                                0xE => srcdata | dstdata,
+                                0x8 => srcdata & dstdata,
+                                0xF => 0xFFFF,
+                                _ => {
+                                    let mut w = 0u32;
+                                    if lfu_nan {
+                                        w |= !srcdata & !dstdata;
+                                    }
+                                    if lfu_na {
+                                        w |= !srcdata & dstdata;
+                                    }
+                                    if lfu_an {
+                                        w |= srcdata & !dstdata;
+                                    }
+                                    if lfu_a {
+                                        w |= srcdata & dstdata;
+                                    }
+                                    w
+                                }
+                            }
+                        };
+                        if srcshade {
+                            let intensity =
+                                ((srcdata & 0xFF) as i32 + shade_ia).clamp(0, 0xFF) as u32;
+                            writedata = (srcdata & 0xFF00) | intensity;
+                        }
+                        bus.blit_write_u16(dst_addr.wrapping_add(dst_off << 1), writedata as u16);
+                    }
+
+                    a1_x = a1_x.wrapping_add(a1_xadd);
+                    a1_y = a1_y.wrapping_add(a1_yadd);
+                    a2_x = a2_x.wrapping_add(a2_xadd) & a2_mask_x;
+                    a2_y = a2_y.wrapping_add(a2_yadd) & a2_mask_y;
+
+                    if srcshade {
+                        if dst_phrase_mode {
+                            let next_dx = (if dsta2 { a2_x } else { a1_x }) as u32;
+                            if inner_loop == 0 || ((next_dx >> 18) as i32) != px_phrase {
+                                for v in 0..4 {
+                                    gd_i[v] = (gd_i[v] + gd_ia).clamp(0, 0x00FF_FFFF);
+                                    gd_c[v] = (gd_c[v] + gd_ca).clamp(0, 0xFF);
+                                }
+                            }
+                        } else {
+                            gd_i[colour_index] =
+                                (gd_i[colour_index] + gd_ia).clamp(0, 0x00FF_FFFF);
+                            gd_c[colour_index] = (gd_c[colour_index] + gd_ca).clamp(0, 0xFF);
+                        }
+                    }
+                }
+            } else if fast_16_3d_gour {
+                while inner_loop > 0 {
+                    if remaining_ops == 0 {
+                        break 'outer;
+                    }
+                    remaining_ops -= 1;
+                    inner_loop -= 1;
+
+                    if dst_phrase_mode {
+                        let dxu = a1_x as u32;
+                        colour_index = (3 - ((dxu >> 16) & 3)) as usize;
+                        px_phrase = (dxu >> 18) as i32;
+                    }
+
+                    let srczdata = if gourz {
+                        z_i[colour_index] >> 16
+                    } else if need_srczint {
+                        Self::eval_rdata(r_srczint, a2_x, src_depth, src_phrase_mode)
+                    } else {
+                        0
+                    };
+
+                    let dst_off = Self::pixel_offset_16(a1_x, a1_y, dst_width, dst_pitch);
+                    let mut inhibit = clip_a1 && {
+                        let cx = a1_x >> 16;
+                        let cy = a1_y >> 16;
+                        !(cx >= 0 && cx < a1_clip_x && cy >= 0 && cy < a1_clip_y)
+                    };
+
+                    if !inhibit && z_cmp_any {
+                        let dstzdata = if dstenz {
+                            bus.blit_read_u16(
+                                dst_addr.wrapping_add(dst_off.wrapping_add(zoff_words) << 1),
+                            ) as u32
+                        } else {
+                            Self::eval_rdata(r_dstz, a1_x, 4, dst_phrase_mode)
+                        };
+                        if (z_inf && srczdata < dstzdata)
+                            || (z_equ && srczdata == dstzdata)
+                            || (z_sup && srczdata > dstzdata)
+                        {
+                            inhibit = true;
+                        }
+                    }
+
+                    if !inhibit {
+                        let writedata = ((gd_c[colour_index] as u32) << 8)
+                            | ((gd_i[colour_index] as u32) >> 16);
+                        bus.blit_write_u16(dst_addr.wrapping_add(dst_off << 1), writedata as u16);
+                        if dstwrz {
+                            bus.blit_write_u16(
+                                dst_addr.wrapping_add(dst_off.wrapping_add(zoff_words) << 1),
+                                srczdata as u16,
+                            );
+                        }
+                    }
+
+                    a1_x = a1_x.wrapping_add(a1_xadd);
+                    a1_y = a1_y.wrapping_add(a1_yadd);
+                    a2_x = a2_x.wrapping_add(a2_xadd) & a2_mask_x;
+                    a2_y = a2_y.wrapping_add(a2_yadd) & a2_mask_y;
+
+                    if dst_phrase_mode {
+                        if inner_loop == 0 || (((a1_x as u32) >> 18) as i32) != px_phrase {
+                            for v in 0..4 {
+                                if gourz {
+                                    z_i[v] = z_add_sat(z_i[v], zadd);
+                                }
+                                gd_i[v] = (gd_i[v] + gd_ia).clamp(0, 0x00FF_FFFF);
+                                gd_c[v] = (gd_c[v] + gd_ca).clamp(0, 0xFF);
+                            }
+                        }
+                    } else {
+                        if gourz {
+                            z_i[colour_index] = z_add_sat(z_i[colour_index], zadd);
+                        }
+                        gd_i[colour_index] = (gd_i[colour_index] + gd_ia).clamp(0, 0x00FF_FFFF);
+                        gd_c[colour_index] = (gd_c[colour_index] + gd_ca).clamp(0, 0xFF);
+                    }
+                }
+            } else {
             while inner_loop > 0 {
                 if remaining_ops == 0 {
                     break 'outer;
                 }
                 remaining_ops -= 1;
                 inner_loop -= 1;
-                let mut srczdata = 0u32;
-                let mut writedata = 0u32;
-                let mut inhibit = false;
+
+                let (src_x, src_y, dst_x, dst_y) = if dsta2 {
+                    (a1_x, a1_y, a2_x, a2_y)
+                } else {
+                    (a2_x, a2_y, a1_x, a1_y)
+                };
 
                 if dst_phrase_mode && (gourd || srcshade || gourz) {
-                    let dst_x = (if dsta2 { a2_x } else { a1_x }) as u32;
-                    colour_index = (3 - ((dst_x >> 16) & 3)) as usize;
-                    px_phrase = (dst_x >> 18) as i32;
+                    let dxu = dst_x as u32;
+                    colour_index = (3 - ((dxu >> 16) & 3)) as usize;
+                    px_phrase = (dxu >> 18) as i32;
                 }
 
-                if !dsta2 {
-                    // A1 <- A2
-                    let mut srcdata = if srcen || srcenx {
-                        let sd = Self::read_pixel(
-                            bus, a2_addr, a2_x, a2_y, a2_width, a2_pitch, a2_flags,
-                        );
+                let mut srczdata = if gourz {
+                    z_i[colour_index] >> 16
+                } else if need_srczint {
+                    Self::eval_rdata(r_srczint, src_x, src_depth, src_phrase_mode)
+                } else {
+                    0
+                };
+
+                let mut srcdata = if src_fetch_en {
+                    let sd = if src_depth == 4 {
+                        let off = Self::pixel_offset_16(src_x, src_y, src_width, src_pitch);
+                        if srcenz {
+                            let zoff = off.wrapping_add((src_zoffs as u32).wrapping_mul(4));
+                            srczdata = bus.blit_read_u16(src_addr.wrapping_add(zoff << 1)) as u32;
+                        }
+                        bus.blit_read_u16(src_addr.wrapping_add(off << 1)) as u32
+                    } else {
                         if srcenz {
                             srczdata = Self::read_zdata(
-                                bus, a2_addr, a2_x, a2_y, a2_width, a2_pitch, a2_zoffs, a2_flags,
+                                bus, src_addr, src_x, src_y, src_width, src_pitch, src_zoffs,
+                                src_flags,
                             );
-                        } else if (cmd & 0x0001_C020) != 0 {
-                            srczdata = self.read_rdata(SRCZINT, a2_x, a2_flags, a2_phrase_mode);
                         }
-                        sd
-                    } else {
-                        if (cmd & 0x0001_C020) != 0 {
-                            srczdata = self.read_rdata(SRCZINT, a2_x, a2_flags, a2_phrase_mode);
-                        }
-                        self.read_rdata(SRCDATA, a2_x, a2_flags, a2_phrase_mode)
-                    };
-
-                    let dstdata = if dsten {
-                        Self::read_pixel(bus, a1_addr, a1_x, a1_y, a1_width, a1_pitch, a1_flags)
-                    } else {
-                        self.read_rdata(DSTDATA, a1_x, a1_flags, a1_phrase_mode)
-                    };
-
-                    let dstzdata = if dstenz {
-                        Self::read_zdata(
-                            bus, a1_addr, a1_x, a1_y, a1_width, a1_pitch, a1_zoffs, a1_flags,
+                        Self::read_pixel(
+                            bus, src_addr, src_x, src_y, src_width, src_pitch, src_flags,
                         )
-                    } else {
-                        self.read_rdata(DSTZ, a1_x, a1_flags, a1_phrase_mode)
                     };
-
                     if gourz {
                         srczdata = z_i[colour_index] >> 16;
                     }
-                    if (z_inf && srczdata < dstzdata)
-                        || (z_equ && srczdata == dstzdata)
-                        || (z_sup && srczdata > dstzdata)
-                    {
-                        inhibit = true;
-                    }
+                    sd
+                } else if !gourd || bcompen || dcompen || srcshade {
+                    Self::eval_rdata(r_srcdata, src_x, src_depth, src_phrase_mode)
+                } else {
+                    0
+                };
 
-                    if dcompen || bcompen {
+                // Precompute 16-bpp destination pixel offset ONCE and share across read/Z-read/write/Z-write!
+                let dst_off_16 = if dst_depth == 4 {
+                    Self::pixel_offset_16(dst_x, dst_y, dst_width, dst_pitch)
+                } else {
+                    0
+                };
+
+                let dstdata = if dsten {
+                    if dst_depth == 4 {
+                        bus.blit_read_u16(dst_addr.wrapping_add(dst_off_16 << 1)) as u32
+                    } else {
+                        Self::read_pixel(
+                            bus, dst_addr, dst_x, dst_y, dst_width, dst_pitch, dst_flags,
+                        )
+                    }
+                } else if need_dstdata {
+                    Self::eval_rdata(r_dstdata, dst_x, dst_depth, dst_phrase_mode)
+                } else {
+                    0
+                };
+
+                let dstzdata = if dstenz {
+                    if dst_depth == 4 {
+                        let zoff = dst_off_16.wrapping_add((dst_zoffs as u32).wrapping_mul(4));
+                        bus.blit_read_u16(dst_addr.wrapping_add(zoff << 1)) as u32
+                    } else {
+                        Self::read_zdata(
+                            bus, dst_addr, dst_x, dst_y, dst_width, dst_pitch, dst_zoffs,
+                            dst_flags,
+                        )
+                    }
+                } else if need_dstz {
+                    Self::eval_rdata(r_dstz, dst_x, dst_depth, dst_phrase_mode)
+                } else {
+                    0
+                };
+
+                let mut inhibit = (z_inf && srczdata < dstzdata)
+                    || (z_equ && srczdata == dstzdata)
+                    || (z_sup && srczdata > dstzdata);
+
+                if dcompen || bcompen {
+                    if bcompen {
+                        let pix_shift = (!bit_pos) & (bpp_src.saturating_sub(1));
+                        srcdata = (srcdata >> pix_shift) & 1;
+                        bit_pos = bit_pos.wrapping_add(1);
+                    }
+                    if !cmpdst {
                         if bcompen {
-                            let pix_shift = (!bit_pos) & (bpp_src.saturating_sub(1));
-                            srcdata = (srcdata >> pix_shift) & 1;
-                            bit_pos = bit_pos.wrapping_add(1);
-                        }
-                        if !cmpdst {
-                            if bcompen {
-                                if srcdata == 0 {
-                                    inhibit = true;
-                                }
-                            } else if srcdata == 0
-                                || srcdata
-                                    == self.read_rdata(
-                                        PATTERNDATA,
-                                        a2_x,
-                                        a2_flags,
-                                        a2_phrase_mode,
-                                    )
-                            {
+                            if srcdata == 0 {
                                 inhibit = true;
                             }
-                        } else if dstdata
-                            == self.read_rdata(PATTERNDATA, a1_x, a1_flags, a1_phrase_mode)
+                        } else if srcdata == 0
+                            || srcdata
+                                == Self::eval_rdata(r_patdata, src_x, src_depth, src_phrase_mode)
                         {
                             inhibit = true;
                         }
+                    } else if dstdata
+                        == Self::eval_rdata(r_patdata, dst_x, dst_depth, dst_phrase_mode)
+                    {
+                        inhibit = true;
                     }
+                }
 
-                    if clip_a1 {
-                        let cx = a1_x >> 16;
-                        let cy = a1_y >> 16;
-                        if !(cx >= 0 && cx < a1_clip_x && cy >= 0 && cy < a1_clip_y) {
-                            inhibit = true;
-                        }
+                if clip_a1 {
+                    let cx = a1_x >> 16;
+                    let cy = a1_y >> 16;
+                    if !(cx >= 0 && cx < a1_clip_x && cy >= 0 && cy < a1_clip_y) {
+                        inhibit = true;
                     }
+                }
 
-                    if !inhibit {
+                let mut writedata = 0u32;
+                if !inhibit {
+                    if gourd && !srcshade {
+                        writedata = ((gd_c[colour_index] as u32) << 8)
+                            | ((gd_i[colour_index] as u32) >> 16);
+                    } else {
                         if patdsel {
                             writedata =
-                                self.read_rdata(PATTERNDATA, a1_x, a1_flags, a1_phrase_mode);
+                                Self::eval_rdata(r_patdata, dst_x, dst_depth, dst_phrase_mode);
                         } else if adddsel {
                             writedata = (srcdata & 0xFF) + (dstdata & 0xFF);
                             if !topben {
@@ -840,182 +1246,66 @@ impl Blitter {
                             };
                             writedata |= (srcdata & 0xF000).wrapping_add(dstdata & 0xF000) & 0xF000;
                         } else {
-                            if lfu_nan {
-                                writedata |= !srcdata & !dstdata;
-                            }
-                            if lfu_na {
-                                writedata |= !srcdata & dstdata;
-                            }
-                            if lfu_an {
-                                writedata |= srcdata & !dstdata;
-                            }
-                            if lfu_a {
-                                writedata |= srcdata & dstdata;
+                            match lfu_mode {
+                                0x0 => writedata = 0,
+                                0xC => writedata = srcdata,
+                                0xA => writedata = dstdata,
+                                0x6 => writedata = srcdata ^ dstdata,
+                                0xE => writedata = srcdata | dstdata,
+                                0x8 => writedata = srcdata & dstdata,
+                                0xF => writedata = !0,
+                                _ => {
+                                    if lfu_nan {
+                                        writedata |= !srcdata & !dstdata;
+                                    }
+                                    if lfu_na {
+                                        writedata |= !srcdata & dstdata;
+                                    }
+                                    if lfu_an {
+                                        writedata |= srcdata & !dstdata;
+                                    }
+                                    if lfu_a {
+                                        writedata |= srcdata & dstdata;
+                                    }
+                                }
                             }
                         }
                         if gourd {
-                            writedata =
-                                ((gd_c[colour_index] as u32) << 8) | ((gd_i[colour_index] as u32) >> 16);
+                            writedata = ((gd_c[colour_index] as u32) << 8)
+                                | ((gd_i[colour_index] as u32) >> 16);
                         }
                         if srcshade {
                             let ia = ((gd_ia >> 16) as u8 as i8) as i32;
                             let intensity = ((srcdata & 0xFF) as i32 + ia).clamp(0, 0xFF) as u32;
                             writedata = (srcdata & 0xFF00) | intensity;
-                        }
-                    } else {
-                        writedata = dstdata;
-                        srczdata = dstzdata;
-                    }
-
-                    if bkgwren || !inhibit {
-                        Self::write_pixel(
-                            bus, a1_addr, a1_x, a1_y, a1_width, a1_pitch, a1_flags, writedata,
-                        );
-                        if dstwrz {
-                            Self::write_zdata(
-                                bus, a1_addr, a1_x, a1_y, a1_width, a1_pitch, a1_zoffs, a1_flags,
-                                srczdata,
-                            );
                         }
                     }
                 } else {
-                    // DSTA2: A1 -> A2
-                    let mut srcdata = if srcen {
-                        let sd = Self::read_pixel(
-                            bus, a1_addr, a1_x, a1_y, a1_width, a1_pitch, a1_flags,
+                    writedata = dstdata;
+                    srczdata = dstzdata;
+                }
+
+                if bkgwren || !inhibit {
+                    if dst_depth == 4 {
+                        bus.blit_write_u16(
+                            dst_addr.wrapping_add(dst_off_16 << 1),
+                            writedata as u16,
                         );
-                        if srcenz {
-                            srczdata = Self::read_zdata(
-                                bus, a1_addr, a1_x, a1_y, a1_width, a1_pitch, a1_zoffs, a1_flags,
+                        if dstwrz {
+                            let zoff = dst_off_16.wrapping_add((dst_zoffs as u32).wrapping_mul(4));
+                            bus.blit_write_u16(
+                                dst_addr.wrapping_add(zoff << 1),
+                                srczdata as u16,
                             );
-                        } else if (cmd & 0x0001_C020) != 0 {
-                            srczdata = self.read_rdata(SRCZINT, a1_x, a1_flags, a1_phrase_mode);
-                        }
-                        sd
-                    } else {
-                        if (cmd & 0x0001_C020) != 0 {
-                            srczdata = self.read_rdata(SRCZINT, a1_x, a1_flags, a1_phrase_mode);
-                        }
-                        self.read_rdata(SRCDATA, a1_x, a1_flags, a1_phrase_mode)
-                    };
-
-                    let dstdata = if dsten {
-                        Self::read_pixel(bus, a2_addr, a2_x, a2_y, a2_width, a2_pitch, a2_flags)
-                    } else {
-                        self.read_rdata(DSTDATA, a2_x, a2_flags, a2_phrase_mode)
-                    };
-
-                    let dstzdata = if dstenz {
-                        Self::read_zdata(
-                            bus, a2_addr, a2_x, a2_y, a2_width, a2_pitch, a2_zoffs, a2_flags,
-                        )
-                    } else {
-                        self.read_rdata(DSTZ, a2_x, a2_flags, a2_phrase_mode)
-                    };
-
-                    if gourz {
-                        srczdata = z_i[colour_index] >> 16;
-                    }
-                    if (z_inf && srczdata < dstzdata)
-                        || (z_equ && srczdata == dstzdata)
-                        || (z_sup && srczdata > dstzdata)
-                    {
-                        inhibit = true;
-                    }
-
-                    if dcompen || bcompen {
-                        if bcompen {
-                            let pix_shift = (!bit_pos) & (bpp_src.saturating_sub(1));
-                            srcdata = (srcdata >> pix_shift) & 1;
-                            bit_pos = bit_pos.wrapping_add(1);
-                        }
-                        if !cmpdst {
-                            if bcompen {
-                                if srcdata == 0 {
-                                    inhibit = true;
-                                }
-                            } else if srcdata == 0
-                                || srcdata
-                                    == self.read_rdata(
-                                        PATTERNDATA,
-                                        a1_x,
-                                        a1_flags,
-                                        a1_phrase_mode,
-                                    )
-                            {
-                                inhibit = true;
-                            }
-                        } else if dstdata
-                            == self.read_rdata(PATTERNDATA, a2_x, a2_flags, a2_phrase_mode)
-                        {
-                            inhibit = true;
-                        }
-                    }
-
-                    if clip_a1 {
-                        let cx = a1_x >> 16;
-                        let cy = a1_y >> 16;
-                        if !(cx >= 0 && cx < a1_clip_x && cy >= 0 && cy < a1_clip_y) {
-                            inhibit = true;
-                        }
-                    }
-
-                    if !inhibit {
-                        if patdsel {
-                            writedata =
-                                self.read_rdata(PATTERNDATA, a2_x, a2_flags, a2_phrase_mode);
-                        } else if adddsel {
-                            writedata = (srcdata & 0xFF) + (dstdata & 0xFF);
-                            if !topben {
-                                let s = ((srcdata & 0xFF) as u8 as i8) as i16;
-                                let d = (dstdata & 0xFF) as i16;
-                                writedata = (s + d).clamp(0, 0xFF) as u32;
-                            } else {
-                                writedata &= 0xFF;
-                            }
-                            let nib_lo = (srcdata & 0xF00) + (dstdata & 0xF00);
-                            writedata |= if !topnen && nib_lo > 0xF00 {
-                                0xF00
-                            } else {
-                                nib_lo & 0xF00
-                            };
-                            writedata |= (srcdata & 0xF000).wrapping_add(dstdata & 0xF000) & 0xF000;
-                        } else {
-                            if lfu_nan {
-                                writedata |= !srcdata & !dstdata;
-                            }
-                            if lfu_na {
-                                writedata |= !srcdata & dstdata;
-                            }
-                            if lfu_an {
-                                writedata |= srcdata & !dstdata;
-                            }
-                            if lfu_a {
-                                writedata |= srcdata & dstdata;
-                            }
-                        }
-                        if gourd {
-                            writedata =
-                                ((gd_c[colour_index] as u32) << 8) | ((gd_i[colour_index] as u32) >> 16);
-                        }
-                        if srcshade {
-                            let ia = ((gd_ia >> 16) as u8 as i8) as i32;
-                            let intensity = ((srcdata & 0xFF) as i32 + ia).clamp(0, 0xFF) as u32;
-                            writedata = (srcdata & 0xFF00) | intensity;
                         }
                     } else {
-                        writedata = dstdata;
-                        srczdata = dstzdata;
-                    }
-
-                    if bkgwren || !inhibit {
                         Self::write_pixel(
-                            bus, a2_addr, a2_x, a2_y, a2_width, a2_pitch, a2_flags, writedata,
+                            bus, dst_addr, dst_x, dst_y, dst_width, dst_pitch, dst_flags, writedata,
                         );
                         if dstwrz {
                             Self::write_zdata(
-                                bus, a2_addr, a2_x, a2_y, a2_width, a2_pitch, a2_zoffs, a2_flags,
-                                srczdata,
+                                bus, dst_addr, dst_x, dst_y, dst_width, dst_pitch, dst_zoffs,
+                                dst_flags, srczdata,
                             );
                         }
                     }
@@ -1067,6 +1357,7 @@ impl Blitter {
                         advance_lane(colour_index, &mut z_i, &mut gd_i, &mut gd_c);
                     }
                 }
+            }
             }
 
             if a1_phrase_mode && a1_psize <= 64 {

@@ -53,7 +53,7 @@
     <P><B>Über MOD4WIN &amp; Bedienung:</B></P>
     <DL>
       <DD><A HREF="#Features">Was ist und was kann MOD4WIN?</A></DD>
-      <DD><A HREF="#new_in_v30">Neuerungen in MOD4WIN 3.20 (Skins, Retro-CPU-Sim, IT-Engine &amp; CLI)</A></DD>
+      <DD><A HREF="#new_in_v30">Neuerungen in MOD4WIN 3.20 (Skins, VLM/AVS-Visualisierung, Retro-CPU-Sim, IT-Engine &amp; CLI)</A></DD>
       <DD><A HREF="#KnopfIndex" REL="popup">Bedienung &amp; Dialoge von MOD4WIN...</A></DD>
       <DD><A HREF="#KeyIndex" REL="popup">Tastenkürzel in MOD4WIN...</A></DD>
       <DD><A HREF="#Effects">Unterstützte Tracker-Effekte</A></DD>
@@ -8449,7 +8449,32 @@
 
     <H3>7. Dual-Build-Architektur: Vom 64-Bit-High-End-PC zurück bis zu Windows 3.11 (Win32s)</H3>
     <P>
-      Als technisches Highlight lässt sich aus exakt derselben Rust-Codebasis nicht nur der moderne 64-Bit-Player für Windows 10/11 und Linux bauen, sondern über das Cargo-Feature <B>--features retro-win32</B> (Zielplattform <I>i586-pc-windows-msvc</I> mit eigenem Win32s-/CRT-Shim und nativem GDI/<I>waveOut</I>-Backend) auch eine echte 32-Bit-EXE erzeugen, die ohne moderne Windows-APIs wieder auf historischer Hardware unter <B>Windows 3.11 (mit Win32s 1.30)</B> sowie <B>Windows 95/98/NT 4.0</B> läuft!
+      Als technisches Highlight lässt sich aus exakt derselben Rust-Codebasis nicht nur der moderne 64-Bit-Player für Windows 10/11 und Linux bauen, sondern über das Cargo-Feature <B>--features retro-win32</B> (Zielplattform <I>i486-win32s-windows-msvc</I> mit eigenem Win32s-/CRT-Shim und nativem GDI/<I>waveOut</I>-Backend) auch eine echte 32-Bit-EXE erzeugen, die ohne moderne Windows-APIs wieder auf historischer Hardware unter <B>Windows 3.11 (mit Win32s 1.30)</B> sowie <B>Windows 95/98/NT 4.0</B> läuft!
+    </P>
+
+    <H3>8. Dual-Engine Musik-Visualisierung (Winamp AVS &amp; Atari Jaguar CD VLM-1)</H3>
+    <P>
+      Über die Taste <B>[V]</B> (bzw. den Button <B>VLM</B>) öffnet MOD4WIN 3.20 ein frei skalierbares Visualisierungsfenster mit zwei umschaltbaren Engines (<B>[N]</B>):
+    </P>
+    <UL TYPE="DISC">
+      <LI><B>Eingebaute Open-Source Winamp AVS / Geiss Engine (komplett ROM-frei):</B> 90 vollständig musikreaktive Presets (<B>A–J × 1–9</B>) mit 512-Punkt-FFT, Beat-Detektor, UV-Warp-Gitter, RotoBlitter, 2D-Wasserwellen und Kaleidoskop-Symmetrien. Sofort ohne externe Dateien nutzbar.</LI>
+      <LI><B>Atari Jaguar CD <I>VLM-1</I> Hardware-VM (Bring Your Own ROM):</B> Sobald eine reguläre Jaguar-CD-BIOS-Datei (<I>jagcd.rom</I>, <I>cdbios.bin</I> oder <I>[BIOS] Atari Jaguar CD (World).j64</I>) – sowie optional das Konsolen-Boot-ROM (<I>jagbios.bin</I> / <I>[BIOS] Atari Jaguar (World).j64</I>) für das originale 3D-Startup-Intro samt <I>Jerry</I>-Sound – im Ordner <I>roms/</I>, <I>jaguar/</I> oder im Benutzer-AppData-Verzeichnis abgelegt wird, führt MOD4WIN Jeff Minters originales 1995er <B>VLM-1</B> nativ auf einer 100 % speichersicheren Jaguar-VM (MC68000 + Tom GPU/Blitter/OP + Jerry DSP/I2S) aus.</LI>
+    </UL>
+    <P>
+      <B>Besonderheiten der originalen VLM-1-Bänke (Musik-Reaktivität &amp; Auto-Cycle):</B>
+    </P>
+    <UL TYPE="DISC">
+      <LI><B>Bänke 1–8 (<I>1-1</I> bis <I>8-9</I>, 72 Presets):</B> Alle 72 regulären Effekte reagieren direkt auf das 64-Band-FFT-Spektrum und die Beat-/Peak-Trigger der laufenden Musik.</LI>
+      <LI><B>Bank 9 (<I>9-1</I> bis <I>9-9</I>, u. a. Sternenfelder wie <I>9-4</I>):</B> Im Original-ROM von 1995 sind diese 9 Effekte bewusst <B>nicht musikreaktiv</B> – es handelt sich um Jeff Minters Ambient-, Sternenfeld- und interaktive „User-Driven“-Effekte (im Stil von <I>Trip-a-Tron</I> / <I>Colourspace</I>). Die Plätze <I>9-5</I> und <I>9-6</I> bleiben ohne manuelle Trigger/Edit-Mode sogar schwarz.</LI>
+      <LI><B>Geheime Bank 10 (<I>10-1</I> bis <I>10-9</I>):</B> Die undokumentierte Bonus-Bank im ROM enthält 9 rein prozedurale/generative Feedback- und Fraktal-Muster ohne Audio-Kopplung.</LI>
+      <LI><B>Auto-Cycle (<I>A</I>):</B> Der automatische Effektwechsel in VLM-1 durchläuft gezielt nur die <B>72 musikreaktiven Presets (Bänke 1–8)</B>. Bank 9 und Secret Bank 10 bleiben jederzeit manuell per <B>&lt;FX</B>/<B>FX&gt;</B>, Mausrad, Leertaste oder Zifferntasten wählbar.</LI>
+    </UL>
+    <P>
+      <B>Verhalten im Stopp-Zustand (Attract-Modus vs. Original-Jaguar):</B><BR>
+      Auf einer echten Atari Jaguar CD bleiben die meisten musikreaktiven Effekte der Bänke 1–8 bei gestoppter Wiedergabe schwarz. Damit das Visualisierungsfenster in MOD4WIN im Leerlauf nicht leer bleibt, speist MOD4WIN im Stopp-Zustand intern einen <B>lautlosen 3-Band-Attract-Träger</B> in den virtuellen <I>Jerry</I>-I2S-Eingang (ohne Tonausgabe an die Lautsprecher) ein. Sobald ein MOD gestartet wird, übernimmt sofort das echte Live-Audiosignal – ein eventuell noch laufendes Jaguar-BIOS-Intro wird dabei nahtlos beendet und direkt in das aktive VLM-Preset umgeschaltet.
+    </P>
+    <P>
+      <B>Wichtige Bedienung im Visualisierungsfenster:</B> <B>&lt;FX</B>/<B>FX&gt;</B>, Mausrad oder Zifferntasten (<I>1–9</I>) für Effekt-/Bankwahl, <B>[A]</B> Auto-Cycle, <B>[C]</B> CRT-Scanlines, <B>[F]</B> oder Doppelklick für zentriertes 4:3-Vollbild, <B>[N]</B> Umschalten zwischen VLM-1 und AVS, <B>[M]</B>/<B>[Tab]</B> für Jeff Minters eingebauten Parameter-Editor. Der letzte Effekt, alle Schalter sowie die Fenstergröße werden automatisch in der <I>MOD4WIN.INI</I> gespeichert.
     </P>
 <!-- /TOPIC -->
           </FONT></TD>

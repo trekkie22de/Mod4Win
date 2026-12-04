@@ -393,31 +393,55 @@ impl SharedFabric {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn dram_get_u16(&self, addr: u32) -> u16 {
         let a = (addr as usize) & (DRAM_SIZE - 1);
-        let hi = self.dram[a];
-        let lo = self.dram[(a + 1) & (DRAM_SIZE - 1)];
-        u16::from_be_bytes([hi, lo])
+        if a < DRAM_SIZE - 1 {
+            u16::from_be_bytes([self.dram[a], self.dram[a + 1]])
+        } else {
+            u16::from_be_bytes([self.dram[a], self.dram[0]])
+        }
     }
 
-    #[inline]
+    #[inline(always)]
     fn dram_set_u16(&mut self, addr: u32, val: u16) {
         let a = (addr as usize) & (DRAM_SIZE - 1);
         let b = val.to_be_bytes();
-        self.dram[a] = b[0];
-        self.dram[(a + 1) & (DRAM_SIZE - 1)] = b[1];
+        if a < DRAM_SIZE - 1 {
+            self.dram[a] = b[0];
+            self.dram[a + 1] = b[1];
+        } else {
+            self.dram[a] = b[0];
+            self.dram[0] = b[1];
+        }
     }
 
-    #[inline]
+    #[inline(always)]
     fn dram_get_u32(&self, addr: u32) -> u32 {
-        ((self.dram_get_u16(addr) as u32) << 16) | (self.dram_get_u16(addr.wrapping_add(2)) as u32)
+        let a = (addr as usize) & (DRAM_SIZE - 1);
+        if a <= DRAM_SIZE - 4 {
+            u32::from_be_bytes([
+                self.dram[a],
+                self.dram[a + 1],
+                self.dram[a + 2],
+                self.dram[a + 3],
+            ])
+        } else {
+            ((self.dram_get_u16(addr) as u32) << 16)
+                | (self.dram_get_u16(addr.wrapping_add(2)) as u32)
+        }
     }
 
-    #[inline]
+    #[inline(always)]
     fn dram_set_u32(&mut self, addr: u32, val: u32) {
-        self.dram_set_u16(addr, (val >> 16) as u16);
-        self.dram_set_u16(addr.wrapping_add(2), val as u16);
+        let a = (addr as usize) & (DRAM_SIZE - 1);
+        let b = val.to_be_bytes();
+        if a <= DRAM_SIZE - 4 {
+            self.dram[a..a + 4].copy_from_slice(&b);
+        } else {
+            self.dram_set_u16(addr, (val >> 16) as u16);
+            self.dram_set_u16(addr.wrapping_add(2), val as u16);
+        }
     }
 
     fn mem_read_u8(&mut self, addr: u32) -> u8 {
@@ -505,8 +529,13 @@ impl SharedFabric {
         }
     }
 
+    #[inline]
     fn mem_read_u32(&mut self, addr: u32) -> u32 {
-        ((self.mem_read_u16(addr) as u32) << 16) | (self.mem_read_u16(addr.wrapping_add(2)) as u32)
+        let a = addr & 0x00FF_FFFF;
+        if a < 0x0080_0000 {
+            return self.dram_get_u32(a);
+        }
+        ((self.mem_read_u16(a) as u32) << 16) | (self.mem_read_u16(a.wrapping_add(2)) as u32)
     }
 
     fn mem_write_u8(&mut self, addr: u32, val: u8, who: BusMaster) {
@@ -550,9 +579,14 @@ impl SharedFabric {
             }
             0x00F0_2200..=0x00F0_229F | 0x00F0_A200..=0x00F0_A29F => {
                 if who != BusMaster::Blitter {
-                    let mut blitter = std::mem::take(&mut self.blitter);
-                    blitter.write_u16(a & 0xFF, val, self);
-                    self.blitter = blitter;
+                    let off = a & 0xFF;
+                    if off == 0x3A || off == 0x39 {
+                        let mut blitter = std::mem::take(&mut self.blitter);
+                        blitter.write_u16(off, val, self);
+                        self.blitter = blitter;
+                    } else {
+                        self.blitter.write_reg_u16(off, val);
+                    }
                 }
             }
             0x00F0_3000..=0x00F0_3FFE | 0x00F0_B000..=0x00F0_BFFE => {
@@ -579,13 +613,23 @@ impl SharedFabric {
         }
     }
 
+    #[inline]
     fn mem_write_u32(&mut self, addr: u32, val: u32, who: BusMaster) {
         let a = addr & 0x00FF_FFFF;
+        if a < 0x0080_0000 {
+            self.dram_set_u32(a, val);
+            return;
+        }
         if (0x00F0_2200..=0x00F0_229C).contains(&a) || (0x00F0_A200..=0x00F0_A29C).contains(&a) {
             if who != BusMaster::Blitter {
-                let mut blitter = std::mem::take(&mut self.blitter);
-                blitter.write_u32(a & 0xFF, val, self);
-                self.blitter = blitter;
+                let off = a & 0xFF;
+                if (0x37..=0x3A).contains(&off) {
+                    let mut blitter = std::mem::take(&mut self.blitter);
+                    blitter.write_u32(off, val, self);
+                    self.blitter = blitter;
+                } else {
+                    self.blitter.write_reg_u32(off, val);
+                }
             }
             return;
         }
@@ -618,6 +662,10 @@ impl BlitBus for SharedFabric {
     #[inline]
     fn blit_write_u32(&mut self, addr: u32, val: u32) {
         self.mem_write_u32(addr, val, BusMaster::Blitter);
+    }
+    #[inline]
+    fn dram_mut(&mut self) -> Option<&mut [u8]> {
+        Some(&mut self.dram[..])
     }
 }
 
@@ -712,7 +760,7 @@ impl RiscBus for FabricOnlyRiscBus<'_> {
 }
 
 impl RiscBus for RiscBusAdapter<'_> {
-    #[inline]
+    #[inline(always)]
     fn local_ram(&self, kind: RiscKind) -> &[u8] {
         match kind {
             RiscKind::Gpu => &self.fabric.gpu_sram[..],
@@ -720,7 +768,7 @@ impl RiscBus for RiscBusAdapter<'_> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn local_ram_mut(&mut self, kind: RiscKind) -> &mut [u8] {
         match kind {
             RiscKind::Gpu => &mut self.fabric.gpu_sram[..],
@@ -728,8 +776,12 @@ impl RiscBus for RiscBusAdapter<'_> {
         }
     }
 
+    #[inline]
     fn read_u8(&mut self, addr: u32, who: BusMaster) -> u8 {
         let a = addr & 0x00FF_FFFF;
+        if a < 0x0080_0000 {
+            return self.fabric.dram[(a as usize) & (DRAM_SIZE - 1)];
+        }
         if self.other_risc.kind == RiscKind::Gpu && (0x00F0_2100..0x00F0_2120).contains(&a) {
             let mut fb = FabricOnlyRiscBus(self.fabric);
             return self.other_risc.mmio_read_u8(a, &mut fb, who);
@@ -746,8 +798,12 @@ impl RiscBus for RiscBusAdapter<'_> {
         self.fabric.mem_read_u8(a)
     }
 
+    #[inline]
     fn read_u16(&mut self, addr: u32, who: BusMaster) -> u16 {
         let a = addr & 0x00FF_FFFF;
+        if a < 0x0080_0000 {
+            return self.fabric.dram_get_u16(a);
+        }
         if self.other_risc.kind == RiscKind::Gpu && (0x00F0_2100..0x00F0_2120).contains(&a) {
             let mut fb = FabricOnlyRiscBus(self.fabric);
             return self.other_risc.mmio_read_u16(a, &mut fb, who);
@@ -764,8 +820,12 @@ impl RiscBus for RiscBusAdapter<'_> {
         self.fabric.mem_read_u16(a)
     }
 
+    #[inline]
     fn read_u32(&mut self, addr: u32, who: BusMaster) -> u32 {
         let a = addr & 0x00FF_FFFF;
+        if a < 0x0080_0000 {
+            return self.fabric.dram_get_u32(a);
+        }
         if self.other_risc.kind == RiscKind::Gpu
             && ((0x00F0_2000..=0x00F0_20FC).contains(&a)
                 || (0x00F0_2100..=0x00F0_211C).contains(&a))
@@ -784,8 +844,13 @@ impl RiscBus for RiscBusAdapter<'_> {
         self.fabric.mem_read_u32(a)
     }
 
+    #[inline]
     fn write_u8(&mut self, addr: u32, val: u8, who: BusMaster) {
         let a = addr & 0x00FF_FFFF;
+        if a < 0x0080_0000 {
+            self.fabric.dram[(a as usize) & (DRAM_SIZE - 1)] = val;
+            return;
+        }
         if self.other_risc.kind == RiscKind::Gpu && (0x00F0_2100..0x00F0_2120).contains(&a) {
             let mut fb = FabricOnlyRiscBus(self.fabric);
             self.other_risc.mmio_write_u8(a, val, &mut fb, who);
@@ -808,8 +873,13 @@ impl RiscBus for RiscBusAdapter<'_> {
         self.fabric.mem_write_u8(a, val, who);
     }
 
+    #[inline]
     fn write_u16(&mut self, addr: u32, val: u16, who: BusMaster) {
         let a = addr & 0x00FF_FFFF;
+        if a < 0x0080_0000 {
+            self.fabric.dram_set_u16(a, val);
+            return;
+        }
         if self.other_risc.kind == RiscKind::Gpu && (0x00F0_2100..0x00F0_2120).contains(&a) {
             let mut fb = FabricOnlyRiscBus(self.fabric);
             self.other_risc.mmio_write_u16(a, val, &mut fb, who);
@@ -832,8 +902,13 @@ impl RiscBus for RiscBusAdapter<'_> {
         self.fabric.mem_write_u16(a, val, who);
     }
 
+    #[inline]
     fn write_u32(&mut self, addr: u32, val: u32, who: BusMaster) {
         let a = addr & 0x00FF_FFFF;
+        if a < 0x0080_0000 {
+            self.fabric.dram_set_u32(a, val);
+            return;
+        }
         if self.other_risc.kind == RiscKind::Gpu && (0x00F0_2100..=0x00F0_211C).contains(&a) {
             let mut fb = FabricOnlyRiscBus(self.fabric);
             self.other_risc.mmio_write_u32(a, val, &mut fb, who);
@@ -888,8 +963,12 @@ struct M68kBusView<'a> {
 }
 
 impl AddressBus for M68kBusView<'_> {
+    #[inline]
     fn read_byte(&mut self, address: u32) -> u8 {
         let a = address & 0x00FF_FFFF;
+        if a < 0x0080_0000 {
+            return self.fabric.dram[(a as usize) & (DRAM_SIZE - 1)];
+        }
         let norm_tom = if (0x00F0_8000..=0x00F0_BFFF).contains(&a) {
             a & !0x8000
         } else {
@@ -906,8 +985,12 @@ impl AddressBus for M68kBusView<'_> {
         self.fabric.mem_read_u8(a)
     }
 
+    #[inline]
     fn read_word(&mut self, address: u32) -> u16 {
         let a = address & 0x00FF_FFFF;
+        if a < 0x0080_0000 {
+            return self.fabric.dram_get_u16(a);
+        }
         let norm_tom = if (0x00F0_8000..=0x00F0_BFFF).contains(&a) {
             a & !0x8000
         } else {
@@ -924,8 +1007,12 @@ impl AddressBus for M68kBusView<'_> {
         self.fabric.mem_read_u16(a)
     }
 
+    #[inline]
     fn read_long(&mut self, address: u32) -> u32 {
         let a = address & 0x00FF_FFFF;
+        if a < 0x0080_0000 {
+            return self.fabric.dram_get_u32(a);
+        }
         let norm_tom = if (0x00F0_8000..=0x00F0_BFFF).contains(&a) {
             a & !0x8000
         } else {
@@ -944,8 +1031,13 @@ impl AddressBus for M68kBusView<'_> {
         self.fabric.mem_read_u32(a)
     }
 
+    #[inline]
     fn write_byte(&mut self, address: u32, value: u8) {
         let a = address & 0x00FF_FFFF;
+        if a < 0x0080_0000 {
+            self.fabric.dram[(a as usize) & (DRAM_SIZE - 1)] = value;
+            return;
+        }
         let norm_tom = if (0x00F0_8000..=0x00F0_BFFF).contains(&a) {
             a & !0x8000
         } else {
@@ -965,8 +1057,13 @@ impl AddressBus for M68kBusView<'_> {
         self.fabric.mem_write_u8(a, value, BusMaster::M68k);
     }
 
+    #[inline]
     fn write_word(&mut self, address: u32, value: u16) {
         let a = address & 0x00FF_FFFF;
+        if a < 0x0080_0000 {
+            self.fabric.dram_set_u16(a, value);
+            return;
+        }
         let norm_tom = if (0x00F0_8000..=0x00F0_BFFF).contains(&a) {
             a & !0x8000
         } else {
@@ -989,8 +1086,13 @@ impl AddressBus for M68kBusView<'_> {
         self.fabric.mem_write_u16(a, value, BusMaster::M68k);
     }
 
+    #[inline]
     fn write_long(&mut self, address: u32, value: u32) {
         let a = address & 0x00FF_FFFF;
+        if a < 0x0080_0000 {
+            self.fabric.dram_set_u32(a, value);
+            return;
+        }
         let norm_tom = if (0x00F0_8000..=0x00F0_BFFF).contains(&a) {
             a & !0x8000
         } else {
@@ -1081,6 +1183,7 @@ pub struct JaguarVm {
     need_initial_gm: bool,
     pub initial_preset: (u8, u8),
     pub frame_count: u64,
+    pub last_field_sysclks: u32,
 }
 
 impl JaguarVm {
@@ -1100,6 +1203,7 @@ impl JaguarVm {
             need_initial_gm: true,
             initial_preset: (0, 4),
             frame_count: 0,
+            last_field_sysclks: 524 * 845,
         };
         vm.boot_direct_vlm();
         vm
@@ -1132,6 +1236,17 @@ impl JaguarVm {
         self.lower_field = false;
         self.need_initial_gm = true;
         self.frame_count = 0;
+        self.last_field_sysclks = 524 * 845;
+    }
+
+    /// Exact crystal duration (`last_field_sysclks / 26,590,906 Hz`) of the most recently executed
+    /// video field, ensuring `JaguarWorker` pacing matches `Jerry` I2S sample synthesis (`VP = 514`
+    /// in `jagbios.bin` = `16.3656 ms`, `VP = 523` in `VLM-1` = `16.6516 ms`) with zero clock drift!
+    #[inline]
+    pub fn last_field_duration(&self) -> std::time::Duration {
+        let clks = self.last_field_sysclks.clamp(169_000, 1_014_000) as u128;
+        let ns = ((clks * 1_000_000_000) / (jerry::NTSC_SYS_CLOCK as u128)) as u64;
+        std::time::Duration::from_nanos(ns)
     }
 
     /// Cold-boot the genuine Atari Jaguar Startup ROM (`jagbios.bin` if installed alongside `jagcd.rom`),
@@ -1379,13 +1494,14 @@ impl JaguarVm {
         };
 
         // NTSC halfline = 31.7777 us = ~845 RISC clocks (26.59 MHz) / ~422 M68000 clocks (13.295 MHz).
-        // Subdivide each halfline into 3 tight quanta (282 + 282 + 281 RISC clocks) so
-        // 44.1 kHz I2S word strobes (~603 RISC clocks) and 68K<->GPU/DSP mailbox syncs
-        // interleave cleanly without losing interrupts!
-        const SUB_RISC: [u32; 3] = [282, 282, 281];
-        const SUB_M68K: [u32; 3] = [141, 141, 140];
+        // Subdivide each halfline into 2 quanta (423 + 422 RISC clocks < 603-clock 44.1 kHz I2S period)
+        // so I2S word strobes and 68K<->GPU/DSP mailbox syncs interleave cleanly without losing interrupts!
+        const SUB_RISC: [u32; 2] = [423, 422];
+        const SUB_M68K: [u32; 2] = [211, 211];
+        let mut halflines_run = 0u32;
 
         for _ in 0..field_halflines {
+            halflines_run += 1;
             // 1. Advance VC and check Vertical Interrupt (`VI`)
             self.vc = self.vc.wrapping_add(1);
             if (self.vc & 0x07FF) > vp_raw && vp_raw > 0 {
@@ -1426,8 +1542,8 @@ impl JaguarVm {
                 self.cpu.set_irq(2);
             }
 
-            // 3. Run 3 tightly interleaved CPU / GPU / DSP / Timer / I2S sub-slices
-            for s in 0..3 {
+            // 3. Run 2 interleaved CPU / GPU / DSP / Timer / I2S sub-slices
+            for s in 0..2 {
                 let r_clks = SUB_RISC[s];
                 let m_clks = SUB_M68K[s];
 
@@ -1517,10 +1633,6 @@ impl JaguarVm {
 
                 // 3e. Step Jerry DSP
                 if self.dsp.is_running() {
-                    // Apply Dave Staugas's original 1995 `cdfront.s` external-I2S unlock
-                    // (`move.l #$37ded4a0, $f1bc58` + `move.l #$7fff, $f1be04`) once `ians.s`
-                    // initializes in slave mode (`SMODE = $14`), opening the Butch subcode
-                    // mute gate so live stereo PCM feeds directly into the 64-bin FFT!
                     if (self.fabric.jerry.smode & 0x1F) == 0x14
                         && self.fabric.dsp_sram[0x0C58..0x0C5C] == [0x37, 0xDE, 0xD4, 0xA2]
                     {
@@ -1546,6 +1658,8 @@ impl JaguarVm {
                 break;
             }
         }
+
+        self.last_field_sysclks = halflines_run * 845;
 
         if self.need_initial_gm && self.vlm_started() {
             let (b, s) = self.initial_preset;
