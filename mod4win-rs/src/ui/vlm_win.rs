@@ -6,8 +6,10 @@
 //!    whenever no external Jaguar ROMs are present (or toggled live via `N`), providing 90
 //!    (`Banks A–J × 1–9`) software-rendered presets with zero external binary blobs.
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::app::{Mod4WinApp, UiSharedState, WindowKind};
@@ -15,6 +17,8 @@ use super::avs::AvsEngine;
 use super::ini_config::Mod4WinIniConfig;
 use super::jaguar::JaguarVm;
 use super::jaguar::jerry::JagButton;
+use super::jaguar::op::{MAX_FB_HEIGHT, MAX_FB_WIDTH};
+use super::live_audio::VlmAudioPipe;
 use super::modern_skin::{draw_modern_hw_btn, draw_modern_lcd_box, draw_modern_window_shell};
 use super::widgets::{draw_frame_3d_1px, fill_rect};
 use super::winit::event::MouseButton;
@@ -34,8 +38,8 @@ pub const VLM_MODERN_WIN_H: u32 = 298;
 pub const VLM_FULLSCREEN_W: u32 = 640;
 pub const VLM_FULLSCREEN_H: u32 = 480;
 
-/// Exact NTSC field period (`1 / 60.05 Hz` ≈ `16,652,789 ns`).
-const NTSC_FIELD_NS: u64 = 16_652_789;
+/// Exact crystal-derived NTSC field period (`442,780 / 26,590,906 Hz` = `16,651,557 ns` ≈ `60.0544 Hz`).
+const NTSC_FIELD_NS: u64 = 16_651_557;
 
 /// Stack-allocated ASCII buffer avoiding per-frame `String` heap allocations in 60 Hz HUD redraws.
 struct StackStr<const N: usize> {
@@ -71,9 +75,475 @@ impl<const N: usize> std::fmt::Write for StackStr<N> {
     }
 }
 
+const ALL_JAG_BTNS: [JagButton; 21] = [
+    JagButton::Up,
+    JagButton::Down,
+    JagButton::Left,
+    JagButton::Right,
+    JagButton::Star,
+    JagButton::Num7,
+    JagButton::Num4,
+    JagButton::Num1,
+    JagButton::Num0,
+    JagButton::Num8,
+    JagButton::Num5,
+    JagButton::Num2,
+    JagButton::Hash,
+    JagButton::Num9,
+    JagButton::Num6,
+    JagButton::Num3,
+    JagButton::A,
+    JagButton::B,
+    JagButton::C,
+    JagButton::Option,
+    JagButton::Pause,
+];
+
+enum JaguarCmd {
+    Boot {
+        with_intro: bool,
+        preset: (u8, u8),
+    },
+    SelectPreset(u8, u8),
+    PulseButton(JagButton, u8),
+    RescanBios,
+}
+
+struct JaguarControl {
+    running: bool,
+    shutdown: bool,
+    auto_cycle: bool,
+    has_bios: bool,
+    is_in_intro: bool,
+    vlm_started: bool,
+    is_editing: bool,
+    bank_and_effect: (usize, usize),
+    cmds: VecDeque<JaguarCmd>,
+}
+
+struct JaguarFrameSnapshot {
+    rgba: Box<[u8]>,
+    width: usize,
+    height: usize,
+}
+
+/// Dedicated background emulation thread for `JaguarVm`.
+///
+/// Decouples 26.59 MHz M68000 + Tom GPU + Jerry DSP execution completely from GUI rasterization
+/// and Wayland/DX12/RDP swapchain `Present()` latency so Jaguar BIOS Intro audio and 60 Hz VLM
+/// synthesis run crystal-locked with zero audio underruns — while parking at `0.0%` CPU on a
+/// `Condvar` whenever the VLM window is closed or switched to built-in AVS mode.
+pub struct JaguarWorker {
+    ctrl: Arc<(Mutex<JaguarControl>, Condvar)>,
+    frame: Arc<Mutex<JaguarFrameSnapshot>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl JaguarWorker {
+    fn spawn(mut vm: JaguarVm, pipe: Arc<VlmAudioPipe>, preset: (u8, u8), auto_cycle: bool) -> Self {
+        vm.initial_preset = preset;
+        for _ in 0..22 {
+            vm.step_frame();
+        }
+        let has_bios = vm.has_bios();
+        let (init_src, _stride, init_w, init_h) = vm.frame_rgba();
+        let mut rgba = vec![0u8; MAX_FB_WIDTH * MAX_FB_HEIGHT * 4].into_boxed_slice();
+        let copy_bytes = (init_h * MAX_FB_WIDTH * 4).min(rgba.len()).min(init_src.len());
+        rgba[..copy_bytes].copy_from_slice(&init_src[..copy_bytes]);
+
+        let frame = Arc::new(Mutex::new(JaguarFrameSnapshot {
+            rgba,
+            width: init_w.max(1),
+            height: init_h.max(1),
+        }));
+        let ctrl = Arc::new((
+            Mutex::new(JaguarControl {
+                running: false,
+                shutdown: false,
+                auto_cycle,
+                has_bios,
+                is_in_intro: false,
+                vlm_started: vm.vlm_started(),
+                is_editing: false,
+                bank_and_effect: (preset.0 as usize, preset.1 as usize),
+                cmds: VecDeque::with_capacity(16),
+            }),
+            Condvar::new(),
+        ));
+
+        let ctrl_th = Arc::clone(&ctrl);
+        let frame_th = Arc::clone(&frame);
+        let thread = std::thread::Builder::new()
+            .name("mod4win-vlm".into())
+            .spawn(move || {
+                Self::worker_loop(vm, pipe, ctrl_th, frame_th);
+            })
+            .ok();
+
+        Self {
+            ctrl,
+            frame,
+            thread,
+        }
+    }
+
+    fn worker_loop(
+        mut vm: JaguarVm,
+        pipe: Arc<VlmAudioPipe>,
+        ctrl: Arc<(Mutex<JaguarControl>, Condvar)>,
+        frame: Arc<Mutex<JaguarFrameSnapshot>>,
+    ) {
+        #[cfg(target_os = "linux")]
+        {
+            unsafe extern "C" {
+                fn setpriority(which: std::ffi::c_int, who: u32, prio: std::ffi::c_int) -> std::ffi::c_int;
+            }
+            // On Linux NPTL, `setpriority(PRIO_PROCESS, 0, -15)` sets `nice -15` on the calling thread (`current`),
+            // keeping the 60.05 Hz Jaguar synthesizer ahead of background browser threads (`nice -8`) without
+            // starving single-core CFS systems.
+            unsafe {
+                let _ = setpriority(0, 0, -15);
+            }
+        }
+
+        let field_dur = Duration::from_nanos(NTSC_FIELD_NS);
+        let mut next_deadline: Option<Instant> = None;
+        let mut pending_preset: Option<(usize, usize)> = None;
+        let mut button_hold_frames = [0u8; 21];
+        let mut auto_cycle_frames: u32 = 0;
+        let mut was_mod_playing = false;
+        let mut attract_phase: f64 = 0.0;
+        let mut rx_scratch = Vec::with_capacity(1024);
+        let mut attract_scratch = Vec::with_capacity(735);
+        let mut intro_tx_scratch = Vec::with_capacity(4096);
+        let mut local_cmds = Vec::with_capacity(8);
+
+        let publish_frame = |vm: &JaguarVm, frame_mtx: &Mutex<JaguarFrameSnapshot>| {
+            let (src, _stride, w, h) = vm.frame_rgba();
+            let copy_len = (h * MAX_FB_WIDTH * 4).min(src.len());
+            if let Ok(mut dst) = frame_mtx.lock() {
+                let n = copy_len.min(dst.rgba.len());
+                dst.rgba[..n].copy_from_slice(&src[..n]);
+                dst.width = w.max(1);
+                dst.height = h.max(1);
+            }
+        };
+
+        loop {
+            let auto_cycle_now = {
+                let (lock, cvar) = &*ctrl;
+                let mut g = lock.lock().unwrap();
+                while !g.shutdown && !g.running && g.cmds.is_empty() {
+                    next_deadline = None;
+                    g = cvar.wait(g).unwrap();
+                }
+                if g.shutdown {
+                    pipe.intro_active.store(false, Ordering::Release);
+                    return;
+                }
+                if g.cmds.is_empty()
+                    && let Some(dl) = next_deadline
+                {
+                    let now = Instant::now();
+                    if dl > now {
+                        let (g2, _) = cvar.wait_timeout(g, dl - now).unwrap();
+                        g = g2;
+                    }
+                }
+                if g.shutdown {
+                    pipe.intro_active.store(false, Ordering::Release);
+                    return;
+                }
+                while let Some(c) = g.cmds.pop_front() {
+                    local_cmds.push(c);
+                }
+                if !g.running && local_cmds.is_empty() {
+                    continue;
+                }
+                g.auto_cycle
+            };
+
+            let mut just_booted_intro = false;
+            for cmd in local_cmds.drain(..) {
+                match cmd {
+                    JaguarCmd::RescanBios => {
+                        if !vm.has_bios()
+                            && let Some(mut fresh) = JaguarVm::try_discover()
+                        {
+                            fresh.initial_preset = vm.initial_preset;
+                            vm = fresh;
+                            if let Ok(mut g) = ctrl.0.lock() {
+                                g.has_bios = vm.has_bios();
+                            }
+                        }
+                    }
+                    JaguarCmd::Boot { with_intro, preset } => {
+                        vm.initial_preset = preset;
+                        vm.clear_buttons();
+                        vm.clear_live_pcm();
+                        button_hold_frames = [0; 21];
+                        auto_cycle_frames = 0;
+                        pending_preset = Some((preset.0 as usize, preset.1 as usize));
+                        pipe.clear_intro_tx();
+                        if with_intro && vm.has_bios() {
+                            vm.boot_with_intro();
+                            pipe.intro_active.store(true, Ordering::Release);
+                            just_booted_intro = true;
+                        } else {
+                            vm.boot_direct_vlm();
+                            pipe.intro_active.store(false, Ordering::Release);
+                        }
+                        next_deadline = Some(Instant::now());
+                    }
+                    JaguarCmd::SelectPreset(b, s) => {
+                        vm.initial_preset = (b, s);
+                        auto_cycle_frames = 0;
+                        if vm.vlm_started() {
+                            vm.select_preset(b as usize, s as usize);
+                            pending_preset = None;
+                        } else {
+                            pending_preset = Some((b as usize, s as usize));
+                        }
+                    }
+                    JaguarCmd::PulseButton(btn, hold) => {
+                        let idx = btn as usize;
+                        button_hold_frames[idx] = button_hold_frames[idx].max(hold.max(1));
+                        vm.set_button(btn, true);
+                    }
+                }
+            }
+
+            let is_running = ctrl.0.lock().map(|g| g.running).unwrap_or(false);
+            if !is_running {
+                publish_frame(&vm, &frame);
+                if let Ok(mut g) = ctrl.0.lock() {
+                    g.is_in_intro = vm.is_in_intro();
+                    g.vlm_started = vm.vlm_started();
+                    g.is_editing = vm.is_editing();
+                }
+                continue;
+            }
+
+            let mod_playing = pipe.mod_playing.load(Ordering::Relaxed);
+            let active_or_paused = pipe.mod_active_or_paused.load(Ordering::Relaxed);
+            let out_rate = pipe.output_sample_rate.load(Ordering::Relaxed).max(8_000);
+
+            // Smart Mid-Intro Cutover: immediately abort startup sound and jump into live VLM-1!
+            if active_or_paused && vm.is_in_intro() {
+                pipe.clear_intro_tx();
+                vm.boot_direct_vlm();
+                just_booted_intro = false;
+            }
+
+            let started_playing = mod_playing && !was_mod_playing;
+            was_mod_playing = mod_playing;
+
+            rx_scratch.clear();
+            if let Ok(mut q) = pipe.queues.lock() {
+                if mod_playing {
+                    while let Some(pair) = q.rx_pcm.pop_front() {
+                        rx_scratch.push(pair);
+                    }
+                } else {
+                    q.rx_pcm.clear();
+                }
+            }
+            if mod_playing {
+                if started_playing {
+                    vm.clear_live_pcm();
+                }
+                if !rx_scratch.is_empty() {
+                    vm.push_live_pcm(&rx_scratch);
+                }
+            }
+
+            // Pre-roll 9 fields (~95 ms of post-SMODE audio) right on intro boot so `cpal`
+            // immediately gets a full jitter cushion without blocking the main GUI thread!
+            let steps = if just_booted_intro { 9usize } else { 1usize };
+            intro_tx_scratch.clear();
+
+            for _ in 0..steps {
+                if !mod_playing && !vm.is_in_intro() {
+                    attract_scratch.clear();
+                    let ph0 = attract_phase;
+                    for i in 0..735 {
+                        let t = ph0 + (i as f64) * (1.0 / 44_100.0);
+                        let env = 0.55 + 0.45 * (t * 1.35).sin();
+                        let bass = (t * std::f64::consts::TAU * 82.0).sin() * 9_500.0 * env;
+                        let mid = (t * std::f64::consts::TAU * 392.0).sin() * 6_200.0 * env;
+                        let high = (t * std::f64::consts::TAU * 3_300.0).sin() * 4_200.0 * env;
+                        let l = (bass + mid + high) as i16;
+                        let r = (bass - mid + high) as i16;
+                        attract_scratch.push((l, r));
+                    }
+                    attract_phase = (ph0 + 735.0 / 44_100.0) % (3600.0 * std::f64::consts::TAU);
+                    vm.push_live_pcm(&attract_scratch);
+                }
+
+                for (i, &btn) in ALL_JAG_BTNS.iter().enumerate() {
+                    if button_hold_frames[i] > 0 {
+                        button_hold_frames[i] -= 1;
+                        if button_hold_frames[i] == 0 {
+                            vm.set_button(btn, false);
+                        }
+                    }
+                }
+
+                vm.step_frame();
+                if let Some((b, s)) = pending_preset
+                    && vm.vlm_started()
+                {
+                    vm.select_preset(b, s);
+                    pending_preset = None;
+                }
+                if vm.is_in_intro() && !mod_playing && !active_or_paused {
+                    vm.drain_intro_audio(out_rate, &mut intro_tx_scratch);
+                } else {
+                    vm.drain_intro_audio(out_rate, &mut Vec::new());
+                }
+
+                if auto_cycle_now && mod_playing && vm.vlm_started() && !vm.is_editing() {
+                    auto_cycle_frames += 1;
+                    if auto_cycle_frames >= 600 {
+                        auto_cycle_frames = 0;
+                        let (cb, cs) = vm.current_bank_and_effect();
+                        let total = if cb >= 9 { 90i32 } else { 81i32 };
+                        let flat = (cb as i32) * 9 + ((cs as i32) - 1);
+                        let next = (flat + 1).rem_euclid(total);
+                        vm.select_preset((next / 9) as usize, ((next % 9) + 1) as usize);
+                    }
+                }
+            }
+
+            let in_intro_now = vm.is_in_intro();
+            pipe.intro_active
+                .store(in_intro_now && !active_or_paused, Ordering::Release);
+            if !intro_tx_scratch.is_empty()
+                && !active_or_paused
+                && let Ok(mut q) = pipe.queues.lock()
+            {
+                for &pair in &intro_tx_scratch {
+                    if q.intro_tx_pcm.len() >= 32768 {
+                        q.intro_tx_pcm.pop_front();
+                    }
+                    q.intro_tx_pcm.push_back(pair);
+                }
+            }
+
+            publish_frame(&vm, &frame);
+            if let Ok(mut g) = ctrl.0.lock() {
+                g.has_bios = vm.has_bios();
+                g.is_in_intro = in_intro_now;
+                g.vlm_started = vm.vlm_started();
+                g.is_editing = vm.is_editing();
+                if vm.vlm_started() && pending_preset.is_none() {
+                    g.bank_and_effect = vm.current_bank_and_effect();
+                }
+            }
+
+            let now = Instant::now();
+            next_deadline = Some(match next_deadline {
+                Some(dl) if !just_booted_intro && now.saturating_duration_since(dl) < Duration::from_millis(120) => {
+                    dl + field_dur
+                }
+                _ => now + field_dur,
+            });
+        }
+    }
+
+    fn set_running(&self, running: bool) {
+        let (lock, cvar) = &*self.ctrl;
+        if let Ok(mut g) = lock.lock() {
+            g.running = running;
+            cvar.notify_one();
+        }
+    }
+
+    fn set_auto_cycle(&self, auto_cycle: bool) {
+        if let Ok(mut g) = self.ctrl.0.lock() {
+            g.auto_cycle = auto_cycle;
+        }
+    }
+
+    fn has_bios(&self) -> bool {
+        self.ctrl.0.lock().map(|g| g.has_bios).unwrap_or(false)
+    }
+
+    fn is_in_intro(&self) -> bool {
+        self.ctrl.0.lock().map(|g| g.is_in_intro).unwrap_or(false)
+    }
+
+    fn is_editing(&self) -> bool {
+        self.ctrl.0.lock().map(|g| g.is_editing).unwrap_or(false)
+    }
+
+    fn bank_and_effect(&self) -> Option<(usize, usize)> {
+        let g = self.ctrl.0.lock().ok()?;
+        if g.vlm_started && !g.is_in_intro {
+            Some(g.bank_and_effect)
+        } else {
+            None
+        }
+    }
+
+    fn boot(&self, with_intro: bool, preset: (u8, u8), rescan_bios: bool) {
+        let (lock, cvar) = &*self.ctrl;
+        if let Ok(mut g) = lock.lock() {
+            if rescan_bios && !g.has_bios {
+                g.cmds.push_back(JaguarCmd::RescanBios);
+            }
+            let effective_intro = with_intro && g.has_bios;
+            g.is_in_intro = effective_intro;
+            g.vlm_started = !effective_intro;
+            g.is_editing = false;
+            g.bank_and_effect = (preset.0 as usize, preset.1 as usize);
+            g.running = true;
+            g.cmds.push_back(JaguarCmd::Boot {
+                with_intro,
+                preset,
+            });
+            cvar.notify_one();
+        }
+    }
+
+    fn select_preset(&self, b: u8, s: u8) {
+        let (lock, cvar) = &*self.ctrl;
+        if let Ok(mut g) = lock.lock() {
+            g.bank_and_effect = (b as usize, s as usize);
+            g.cmds.push_back(JaguarCmd::SelectPreset(b, s));
+            cvar.notify_one();
+        }
+    }
+
+    fn pulse_button(&self, btn: JagButton, hold: u8) {
+        let (lock, cvar) = &*self.ctrl;
+        if let Ok(mut g) = lock.lock() {
+            g.cmds.push_back(JaguarCmd::PulseButton(btn, hold));
+            cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for JaguarWorker {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.ctrl;
+            if let Ok(mut g) = lock.lock() {
+                g.shutdown = true;
+                g.running = false;
+                cvar.notify_all();
+            }
+        }
+        if let Some(th) = self.thread.take() {
+            let _ = th.join();
+        }
+    }
+}
+
 pub struct VlmState {
-    pub jaguar_vm: Option<JaguarVm>,
+    pub jaguar_worker: Option<JaguarWorker>,
     pub avs: Option<AvsEngine>,
+    pub vlm_pipe: Arc<VlmAudioPipe>,
     discovered_once: bool,
     saved_preset: (u8, u8), // (bank 0..=9, sub 1..=9)
     explicit_auto_cycle: Option<bool>,
@@ -89,16 +559,10 @@ pub struct VlmState {
 
     last_step_instant: Option<Instant>,
     accum_ns: u64,
-    pending_preroll_frames: u8,
     auto_cycle_frames: u32,
     pending_preset: Option<(usize, usize)>,
-    button_hold_frames: [u8; 21],
-    was_mod_playing: bool,
-    attract_phase: f64,
-
+    was_in_intro_ui: bool,
     rx_scratch: Vec<(i16, i16)>,
-    attract_scratch: Vec<(i16, i16)>,
-    intro_tx_scratch: Vec<(i16, i16)>,
 }
 
 impl Default for VlmState {
@@ -111,9 +575,14 @@ impl VlmState {
     /// Lightweight zero-I/O constructor — neither `JaguarVm` ROM discovery nor `AvsEngine`
     /// framebuffer allocation runs until the user actually opens the VLM window!
     pub fn new() -> Self {
+        Self::with_pipe(Arc::new(VlmAudioPipe::new()))
+    }
+
+    pub fn with_pipe(vlm_pipe: Arc<VlmAudioPipe>) -> Self {
         Self {
-            jaguar_vm: None,
+            jaguar_worker: None,
             avs: None,
+            vlm_pipe,
             discovered_once: false,
             saved_preset: (0, 4),
             explicit_auto_cycle: None,
@@ -128,20 +597,19 @@ impl VlmState {
             osd_until: Instant::now() + Duration::from_secs(3),
             last_step_instant: None,
             accum_ns: 0,
-            pending_preroll_frames: 0,
             auto_cycle_frames: 0,
             pending_preset: None,
-            button_hold_frames: [0; 21],
-            was_mod_playing: false,
-            attract_phase: 0.0,
+            was_in_intro_ui: false,
             rx_scratch: Vec::new(),
-            attract_scratch: Vec::new(),
-            intro_tx_scratch: Vec::new(),
         }
     }
 
     pub fn from_ini(ini: &Mod4WinIniConfig) -> Self {
-        let mut s = Self::new();
+        Self::from_ini_with_pipe(ini, Arc::new(VlmAudioPipe::new()))
+    }
+
+    pub fn from_ini_with_pipe(ini: &Mod4WinIniConfig, vlm_pipe: Arc<VlmAudioPipe>) -> Self {
+        let mut s = Self::with_pipe(vlm_pipe);
         let bank = ini.vlm_bank.min(9);
         let sub = ini.vlm_sub.clamp(1, 9);
         s.saved_preset = (bank, sub);
@@ -184,19 +652,19 @@ impl VlmState {
     pub fn ensure_initialized(&mut self) {
         if !self.discovered_once {
             self.discovered_once = true;
-            let mut vm = JaguarVm::try_discover();
-            if let Some(ref mut j) = vm {
-                j.initial_preset = self.saved_preset;
-                for _ in 0..22 {
-                    j.step_frame();
-                }
+            if let Some(vm) = JaguarVm::try_discover() {
                 if let Some(ac) = self.explicit_auto_cycle {
                     self.auto_cycle = ac;
                 }
+                self.jaguar_worker = Some(JaguarWorker::spawn(
+                    vm,
+                    Arc::clone(&self.vlm_pipe),
+                    self.saved_preset,
+                    self.auto_cycle,
+                ));
             } else {
                 self.auto_cycle = self.explicit_auto_cycle.unwrap_or(true);
             }
-            self.jaguar_vm = vm;
         }
     }
 
@@ -216,15 +684,15 @@ impl VlmState {
 
     #[inline]
     pub fn using_jaguar(&self) -> bool {
-        self.jaguar_vm.is_some() && !self.force_avs
+        self.jaguar_worker.is_some() && !self.force_avs
     }
 
     #[inline]
     pub fn is_in_intro(&self) -> bool {
         if self.using_jaguar()
-            && let Some(ref vm) = self.jaguar_vm
+            && let Some(ref w) = self.jaguar_worker
         {
-            vm.is_in_intro()
+            w.is_in_intro()
         } else {
             false
         }
@@ -233,9 +701,9 @@ impl VlmState {
     #[inline]
     pub fn is_editing(&self) -> bool {
         if self.using_jaguar()
-            && let Some(ref vm) = self.jaguar_vm
+            && let Some(ref w) = self.jaguar_worker
         {
-            vm.is_editing()
+            w.is_editing()
         } else {
             false
         }
@@ -246,31 +714,51 @@ impl VlmState {
         self.osd_until = Instant::now() + Duration::from_millis(2600);
     }
 
+    /// Parks the background `JaguarWorker` thread (`0.0%` CPU) when the VLM window closes.
+    pub fn on_window_closed(&mut self) {
+        self.last_step_instant = None;
+        self.was_in_intro_ui = false;
+        if let Some(ref w) = self.jaguar_worker {
+            w.set_running(false);
+        }
+    }
+
     /// Invoked whenever the VLM window is opened.
     /// Re-checks disk for newly dropped `jagcd.rom` / `jagbios.bin` if not yet loaded,
     /// and plays the Jaguar Startup Intro (+ audio) ONLY when playback is genuinely stopped
     /// (`allow_intro == true`, i.e. neither playing nor paused)!
     pub fn on_window_opened(&mut self, mod_playing: bool, allow_intro: bool) {
         self.ensure_initialized();
-        // Also re-scan if the user initially opened VLM with only `jagcd.rom` and later
-        // dropped `[BIOS]_Atari_Jaguar_(World).j64` / `jagbios.bin` into the ROM folder!
-        if self.jaguar_vm.as_ref().is_none_or(|vm| !vm.has_bios())
-            && let Some(mut fresh) = JaguarVm::try_discover()
+        // Also re-scan if the user initially opened VLM without ROMs (or with only `jagcd.rom`)
+        // and later dropped `[BIOS]_Atari_Jaguar_(World).j64` / `jagbios.bin` into the ROM folder!
+        if self.jaguar_worker.is_none()
+            && let Some(vm) = JaguarVm::try_discover()
         {
-            fresh.initial_preset = self.saved_preset;
-            self.jaguar_vm = Some(fresh);
+            self.jaguar_worker = Some(JaguarWorker::spawn(
+                vm,
+                Arc::clone(&self.vlm_pipe),
+                self.saved_preset,
+                self.auto_cycle,
+            ));
+        } else if self
+            .jaguar_worker
+            .as_ref()
+            .is_some_and(|w| !w.has_bios())
+            && let Some(vm) = JaguarVm::try_discover()
+            && vm.has_bios()
+        {
+            self.jaguar_worker = Some(JaguarWorker::spawn(
+                vm,
+                Arc::clone(&self.vlm_pipe),
+                self.saved_preset,
+                self.auto_cycle,
+            ));
         }
-        self.last_step_instant = Some(Instant::now());
+
+        self.last_step_instant = None;
         self.accum_ns = 0;
         self.auto_cycle_frames = 0;
         self.pending_preset = Some((self.saved_preset.0 as usize, self.saved_preset.1 as usize));
-        self.button_hold_frames = [0; 21];
-        self.was_mod_playing = mod_playing;
-        if let Some(ref mut vm) = self.jaguar_vm {
-            vm.initial_preset = self.saved_preset;
-            vm.clear_buttons();
-            vm.clear_live_pcm();
-        }
         if let Some(ref mut avs) = self.avs {
             avs.select_preset(
                 self.saved_preset.0 as usize,
@@ -280,19 +768,21 @@ impl VlmState {
         }
 
         if self.using_jaguar() {
-            if let Some(ref mut vm) = self.jaguar_vm {
-                if !allow_intro || mod_playing || !vm.has_bios() {
-                    self.pending_preroll_frames = 0;
-                    vm.boot_direct_vlm();
+            if let Some(ref w) = self.jaguar_worker {
+                w.set_auto_cycle(self.auto_cycle);
+                let run_intro = allow_intro && !mod_playing && w.has_bios();
+                w.boot(run_intro, self.saved_preset, false);
+                self.was_in_intro_ui = run_intro;
+                if !run_intro {
                     self.touch_osd();
-                } else {
-                    self.pending_preroll_frames = 2;
-                    vm.boot_with_intro();
                 }
             }
         } else {
+            if let Some(ref w) = self.jaguar_worker {
+                w.set_running(false);
+            }
+            self.was_in_intro_ui = false;
             self.ensure_avs();
-            self.pending_preroll_frames = 0;
             self.touch_osd();
         }
     }
@@ -335,10 +825,10 @@ impl VlmState {
         if self.using_jaguar() {
             if let Some(target) = self.pending_preset {
                 target
-            } else if let Some(ref vm) = self.jaguar_vm
-                && vm.vlm_started()
+            } else if let Some(ref w) = self.jaguar_worker
+                && let Some(be) = w.bank_and_effect()
             {
-                vm.current_bank_and_effect()
+                be
             } else {
                 (self.saved_preset.0 as usize, self.saved_preset.1 as usize)
             }
@@ -365,20 +855,14 @@ impl VlmState {
         self.saved_preset = (b as u8, s as u8);
         self.avs_bank_shadow = b;
         self.avs_sub_shadow = s - 1;
+        self.pending_preset = None;
         if let Some(ref mut avs) = self.avs {
             avs.select_preset(b, s - 1);
         }
         let using_jag = self.using_jaguar();
-        if let Some(ref mut vm) = self.jaguar_vm {
-            vm.initial_preset = (b as u8, s as u8);
-            if using_jag {
-                if vm.vlm_started() {
-                    vm.select_preset(b, s);
-                    self.pending_preset = None;
-                } else {
-                    self.pending_preset = Some((b, s));
-                }
-            }
+        if let Some(ref w) = self.jaguar_worker {
+            w.set_auto_cycle(self.auto_cycle);
+            w.select_preset(b as u8, s as u8);
         }
         if !using_jag {
             self.ensure_avs().select_preset(b, s - 1);
@@ -419,42 +903,43 @@ impl VlmState {
         self.auto_cycle = !self.auto_cycle;
         self.explicit_auto_cycle = Some(self.auto_cycle);
         self.auto_cycle_frames = 0;
+        if let Some(ref w) = self.jaguar_worker {
+            w.set_auto_cycle(self.auto_cycle);
+        }
         self.touch_osd();
     }
 
     /// Toggle between authentic Atari Jaguar `VLM-1` (when `jagcd.rom` is installed) and built-in Winamp AVS (`N` key).
     pub fn toggle_engine_mode(&mut self) {
-        let had_jaguar = self.jaguar_vm.is_some();
+        let had_jaguar = self.jaguar_worker.is_some();
         if !had_jaguar {
             self.discovered_once = true;
-            let mut vm = JaguarVm::try_discover();
-            if let Some(ref mut j) = vm {
-                j.initial_preset = self.saved_preset;
-                for _ in 0..22 {
-                    j.step_frame();
-                }
+            if let Some(vm) = JaguarVm::try_discover() {
+                self.jaguar_worker = Some(JaguarWorker::spawn(
+                    vm,
+                    Arc::clone(&self.vlm_pipe),
+                    self.saved_preset,
+                    self.auto_cycle,
+                ));
             }
-            self.jaguar_vm = vm;
         }
-        if self.jaguar_vm.is_some() {
+        if self.jaguar_worker.is_some() {
             if !had_jaguar {
-                // Newly hot-dropped `jagcd.rom` discovered: engage Jaguar VLM-1 immediately!
                 self.force_avs = false;
             } else {
                 self.force_avs = !self.force_avs;
             }
         }
-        self.button_hold_frames = [0; 21];
         self.auto_cycle_frames = 0;
         let (sb, ss) = (self.saved_preset.0 as usize, self.saved_preset.1 as usize);
-        if let Some(ref mut vm) = self.jaguar_vm {
-            vm.clear_buttons();
-            vm.clear_live_pcm();
-            if self.force_avs && vm.is_in_intro() {
-                vm.boot_direct_vlm();
-            }
-            if !self.force_avs {
-                vm.select_preset(sb, ss);
+        if let Some(ref w) = self.jaguar_worker {
+            if self.force_avs {
+                self.vlm_pipe.clear_intro_tx();
+                w.set_running(false);
+            } else {
+                w.set_auto_cycle(self.auto_cycle);
+                w.select_preset(sb as u8, ss as u8);
+                w.set_running(true);
             }
         }
         if !self.using_jaguar() {
@@ -470,54 +955,15 @@ impl VlmState {
     pub fn pulse_button(&mut self, btn: JagButton, hold_frames: u8) {
         self.ensure_initialized();
         if self.using_jaguar() {
-            if let Some(ref mut vm) = self.jaguar_vm {
-                let idx = btn as usize;
-                self.button_hold_frames[idx] = self.button_hold_frames[idx].max(hold_frames.max(1));
-                vm.set_button(btn, true);
+            if let Some(ref w) = self.jaguar_worker {
+                w.pulse_button(btn, hold_frames);
             }
         } else if btn == JagButton::C {
             self.ensure_avs().trigger_strobe();
         }
     }
 
-    fn tick_held_buttons(&mut self) {
-        let Some(ref mut vm) = self.jaguar_vm else {
-            return;
-        };
-        const ALL_BTNS: [JagButton; 21] = [
-            JagButton::Up,
-            JagButton::Down,
-            JagButton::Left,
-            JagButton::Right,
-            JagButton::Star,
-            JagButton::Num7,
-            JagButton::Num4,
-            JagButton::Num1,
-            JagButton::Num0,
-            JagButton::Num8,
-            JagButton::Num5,
-            JagButton::Num2,
-            JagButton::Hash,
-            JagButton::Num9,
-            JagButton::Num6,
-            JagButton::Num3,
-            JagButton::A,
-            JagButton::B,
-            JagButton::C,
-            JagButton::Option,
-            JagButton::Pause,
-        ];
-        for (i, &btn) in ALL_BTNS.iter().enumerate() {
-            if self.button_hold_frames[i] > 0 {
-                self.button_hold_frames[i] -= 1;
-                if self.button_hold_frames[i] == 0 {
-                    vm.set_button(btn, false);
-                }
-            }
-        }
-    }
-
-    /// Blits the active engine's RGBA8888 output (`JaguarVm` or `AvsEngine`) into `(vx, vy, vw, vh)`
+    /// Blits the active engine's RGBA8888 output (`JaguarWorker` or `AvsEngine`) into `(vx, vy, vw, vh)`
     /// of `dst_rgba`, preserving 4:3 aspect ratio in fullscreen with optional CRT scanlines.
     pub fn blit_to_rgba(
         &self,
@@ -532,20 +978,68 @@ impl VlmState {
         if vw == 0 || vh == 0 || dst_w == 0 || dst_h == 0 {
             return;
         }
-        let (src_rgba, src_stride, src_w, src_h) = if self.using_jaguar()
-            && let Some(ref vm) = self.jaguar_vm
+        if self.using_jaguar()
+            && let Some(ref w) = self.jaguar_worker
+            && let Ok(snap) = w.frame.lock()
         {
-            vm.frame_rgba()
-        } else if let Some(ref avs) = self.avs {
-            avs.frame_rgba()
-        } else {
+            Self::blit_raw_rgba(
+                &snap.rgba,
+                MAX_FB_WIDTH,
+                snap.width,
+                snap.height,
+                self.fullscreen,
+                self.crt_scanlines,
+                dst_rgba,
+                dst_w,
+                dst_h,
+                vx,
+                vy,
+                vw,
+                vh,
+            );
             return;
-        };
+        }
+        if let Some(ref avs) = self.avs {
+            let (src_rgba, src_stride, src_w, src_h) = avs.frame_rgba();
+            Self::blit_raw_rgba(
+                src_rgba,
+                src_stride,
+                src_w,
+                src_h,
+                self.fullscreen,
+                self.crt_scanlines,
+                dst_rgba,
+                dst_w,
+                dst_h,
+                vx,
+                vy,
+                vw,
+                vh,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit_raw_rgba(
+        src_rgba: &[u8],
+        src_stride: usize,
+        src_w: usize,
+        src_h: usize,
+        fullscreen: bool,
+        crt_scanlines: bool,
+        dst_rgba: &mut [u8],
+        dst_w: u32,
+        dst_h: u32,
+        vx: i32,
+        vy: i32,
+        vw: u32,
+        vh: u32,
+    ) {
         if src_w == 0 || src_h == 0 {
             return;
         }
 
-        let (rx, ry, rw, rh) = if self.fullscreen && dst_w * 3 != dst_h * 4 {
+        let (rx, ry, rw, rh) = if fullscreen && dst_w * 3 != dst_h * 4 {
             let target_w_from_h = (vh * 4) / 3;
             if target_w_from_h <= vw {
                 let pad_x = ((vw - target_w_from_h) / 2) as i32;
@@ -555,9 +1049,7 @@ impl VlmState {
                 let pad_y = ((vh - target_h) / 2) as i32;
                 (vx, vy + pad_y, vw, target_h)
             }
-        } else if !self.fullscreen && (vw * 15 > vh * 25 || vh * 22 > vw * 17) {
-            // Preserve authentic ~22:15 (`352:240` NTSC CRT) aspect centered inside the black
-            // CRT bezel when the user resizes the VLM window to a wide or tall aspect ratio.
+        } else if !fullscreen && (vw * 15 > vh * 25 || vh * 22 > vw * 17) {
             let target_w_from_h = (vh * 22) / 15;
             if target_w_from_h <= vw {
                 let pad_x = ((vw - target_w_from_h) / 2) as i32;
@@ -571,9 +1063,7 @@ impl VlmState {
             (vx, vy, vw, vh)
         };
 
-        // Only apply scanlines when vertical resolution is at least 2x native (`>= 480p`),
-        // preventing uneven row moiré at 1:1 `240p` window scale.
-        let scanlines = self.crt_scanlines && rh >= (src_h as u32) * 2;
+        let scanlines = crt_scanlines && rh >= (src_h as u32) * 2;
         let x_step_fp = (((src_w as u64) << 16) / (rw as u64)).max(1);
         let y_step_fp = (((src_h as u64) << 16) / (rh as u64)).max(1);
 
@@ -749,7 +1239,7 @@ impl Mod4WinApp {
         self.ini_save_dirty = true;
     }
 
-    /// Advances the active visualization backend (`JaguarVm` or `AvsEngine`) locked to `60.05 Hz`.
+    /// Advances the active visualization backend (`JaguarWorker` state sync or `AvsEngine` 60 Hz step).
     pub(crate) fn step_vlm_if_open(&mut self) {
         if !self.is_window_open(WindowKind::Vlm) {
             self.vlm_state.last_step_instant = None;
@@ -757,147 +1247,67 @@ impl Mod4WinApp {
         }
         self.vlm_state.ensure_initialized();
 
-        let now = Instant::now();
-        let elapsed_ns = match self.vlm_state.last_step_instant {
-            Some(prev) => (now.duration_since(prev).as_nanos() as u64).min(64_000_000),
-            None => NTSC_FIELD_NS,
-        };
-        self.vlm_state.last_step_instant = Some(now);
-        self.vlm_state.accum_ns += elapsed_ns;
-
-        let mut steps_due = (self.vlm_state.accum_ns / NTSC_FIELD_NS).min(3) as u32;
-        self.vlm_state.accum_ns %= NTSC_FIELD_NS;
-        if self.vlm_state.pending_preroll_frames > 0 {
-            steps_due += self.vlm_state.pending_preroll_frames as u32;
-            self.vlm_state.pending_preroll_frames = 0;
-        }
-        if steps_due == 0 {
-            return;
-        }
-
-        let (mod_playing, out_rate) = {
+        let (mod_playing, active_or_paused, out_rate) = {
             let mut st = self.shared_state.lock().unwrap();
             st.vlm_open = true;
-            let playing = st.is_playing && !st.is_paused;
-            let active_or_paused = st.is_playing || st.is_paused;
-
-            // Smart Mid-Intro Cutover: if a MOD is playing or paused while the Jaguar Startup
-            // Intro is mid-flight, cut the intro sound immediately and jump straight to live VLM-1!
-            if active_or_paused && self.vlm_state.is_in_intro() {
-                st.vlm_intro_tx_pcm.clear();
-                if let Some(ref mut vm) = self.vlm_state.jaguar_vm {
-                    vm.boot_direct_vlm();
-                }
-                self.vlm_state.touch_osd();
-            }
-
-            self.vlm_state.rx_scratch.clear();
-            if playing {
-                while let Some(pair) = st.vlm_rx_pcm.pop_front() {
-                    self.vlm_state.rx_scratch.push(pair);
-                }
-            } else {
-                st.vlm_rx_pcm.clear();
-            }
-            (playing, st.live_output_sample_rate.max(8_000))
+            (
+                st.is_playing && !st.is_paused,
+                st.is_playing || st.is_paused,
+                st.live_output_sample_rate.max(8_000),
+            )
         };
+        let pipe = &self.vlm_state.vlm_pipe;
+        pipe.vlm_open.store(true, Ordering::Release);
+        pipe.mod_playing.store(mod_playing, Ordering::Relaxed);
+        pipe.mod_active_or_paused
+            .store(active_or_paused, Ordering::Relaxed);
+        pipe.output_sample_rate.store(out_rate, Ordering::Relaxed);
 
-        let started_playing = mod_playing && !self.vlm_state.was_mod_playing;
-        self.vlm_state.was_mod_playing = mod_playing;
         let prev_saved = self.vlm_state.saved_preset;
 
         if self.vlm_state.using_jaguar() {
-            if mod_playing
-                && let Some(ref mut vm) = self.vlm_state.jaguar_vm
-            {
-                if started_playing {
-                    vm.clear_live_pcm();
-                }
-                if !self.vlm_state.rx_scratch.is_empty() {
-                    vm.push_live_pcm(&self.vlm_state.rx_scratch);
-                }
-            }
-
-            let was_in_intro = self.vlm_state.is_in_intro();
-            self.vlm_state.intro_tx_scratch.clear();
-            for _ in 0..steps_due {
-                // When stopped (`!mod_playing`) and past the Jaguar Startup Intro, feed a gentle,
-                // completely silent-to-speakers multi-band attract carrier into `Jerry`'s internal
-                // `ians.s` 64-bin FFT so `VLM-1` immediately lights up and gently breathes after
-                // the Jaguar Intro instead of showing a black screen while stopped!
-                if !mod_playing
-                    && let Some(ref mut vm) = self.vlm_state.jaguar_vm
-                    && !vm.is_in_intro()
-                {
-                    self.vlm_state.attract_scratch.clear();
-                    let ph0 = self.vlm_state.attract_phase;
-                    for i in 0..735 {
-                        let t = ph0 + (i as f64) * (1.0 / 44_100.0);
-                        let env = 0.55 + 0.45 * (t * 1.35).sin();
-                        let bass = (t * std::f64::consts::TAU * 82.0).sin() * 9_500.0 * env;
-                        let mid = (t * std::f64::consts::TAU * 392.0).sin() * 6_200.0 * env;
-                        let high = (t * std::f64::consts::TAU * 3_300.0).sin() * 4_200.0 * env;
-                        let l = (bass + mid + high) as i16;
-                        let r = (bass - mid + high) as i16;
-                        self.vlm_state.attract_scratch.push((l, r));
-                    }
-                    self.vlm_state.attract_phase =
-                        (ph0 + 735.0 / 44_100.0) % (3600.0 * std::f64::consts::TAU);
-                    vm.push_live_pcm(&self.vlm_state.attract_scratch);
-                }
-
-                self.vlm_state.tick_held_buttons();
-                if let Some(ref mut vm) = self.vlm_state.jaguar_vm {
-                    vm.step_frame();
-                    if let Some((b, s)) = self.vlm_state.pending_preset
-                        && vm.vlm_started()
-                    {
-                        vm.select_preset(b, s);
-                        self.vlm_state.pending_preset = None;
-                    }
-                    if vm.is_in_intro() && !mod_playing {
-                        vm.drain_intro_audio(out_rate, &mut self.vlm_state.intro_tx_scratch);
-                    }
-                    if vm.vlm_started() && self.vlm_state.pending_preset.is_none() {
-                        let (cb, cs) = vm.current_bank_and_effect();
-                        self.vlm_state.saved_preset = (cb.min(9) as u8, cs.clamp(1, 9) as u8);
-                        self.vlm_state.avs_bank_shadow = cb.min(9);
-                        self.vlm_state.avs_sub_shadow = cs.clamp(1, 9) - 1;
-                    }
-                }
-
-                let ready_for_auto = self
-                    .vlm_state
-                    .jaguar_vm
-                    .as_ref()
-                    .is_some_and(|vm| vm.vlm_started() && !vm.is_editing());
-                if self.vlm_state.auto_cycle && mod_playing && ready_for_auto {
-                    self.vlm_state.auto_cycle_frames += 1;
-                    if self.vlm_state.auto_cycle_frames >= 600 {
-                        self.vlm_state.auto_cycle_frames = 0;
-                        self.vlm_state.step_preset(1);
-                    }
-                }
-            }
-
-            if was_in_intro && !self.vlm_state.is_in_intro() {
+            let now_in_intro = self.vlm_state.is_in_intro();
+            if self.vlm_state.was_in_intro_ui && !now_in_intro {
                 self.vlm_state.touch_osd();
             }
+            self.vlm_state.was_in_intro_ui = now_in_intro;
 
-            if !self.vlm_state.intro_tx_scratch.is_empty()
-                && let Ok(mut st) = self.shared_state.lock()
-                && !st.is_playing
-                && !st.is_paused
-            {
-                for &pair in &self.vlm_state.intro_tx_scratch {
-                    if st.vlm_intro_tx_pcm.len() >= 32768 {
-                        st.vlm_intro_tx_pcm.pop_front();
-                    }
-                    st.vlm_intro_tx_pcm.push_back(pair);
+            if let Some(ref w) = self.vlm_state.jaguar_worker {
+                w.set_auto_cycle(self.vlm_state.auto_cycle);
+                if let Some((cb, cs)) = w.bank_and_effect() {
+                    self.vlm_state.pending_preset = None;
+                    self.vlm_state.saved_preset = (cb.min(9) as u8, cs.clamp(1, 9) as u8);
+                    self.vlm_state.avs_bank_shadow = cb.min(9);
+                    self.vlm_state.avs_sub_shadow = cs.clamp(1, 9) - 1;
                 }
             }
         } else {
-            // Built-in Open-Source Winamp AVS / Geiss Engine
+            // Built-in Open-Source Winamp AVS / Geiss Engine (60 Hz on UI thread — ~0.08 ms/frame)
+            let now = Instant::now();
+            let elapsed_ns = match self.vlm_state.last_step_instant {
+                Some(prev) => (now.duration_since(prev).as_nanos() as u64).min(64_000_000),
+                None => NTSC_FIELD_NS,
+            };
+            self.vlm_state.last_step_instant = Some(now);
+            self.vlm_state.accum_ns += elapsed_ns;
+
+            let steps_due = (self.vlm_state.accum_ns / NTSC_FIELD_NS).min(3) as u32;
+            self.vlm_state.accum_ns %= NTSC_FIELD_NS;
+            if steps_due == 0 {
+                return;
+            }
+
+            self.vlm_state.rx_scratch.clear();
+            if let Ok(mut q) = self.vlm_state.vlm_pipe.queues.lock() {
+                if mod_playing {
+                    while let Some(pair) = q.rx_pcm.pop_front() {
+                        self.vlm_state.rx_scratch.push(pair);
+                    }
+                } else {
+                    q.rx_pcm.clear();
+                }
+            }
+
             if mod_playing {
                 let rx = std::mem::take(&mut self.vlm_state.rx_scratch);
                 if !rx.is_empty() {
@@ -1276,10 +1686,8 @@ impl Mod4WinApp {
                         #[cfg(feature = "retro-win32")]
                         {
                             self.vlm_state.toggle_engine_mode();
-                            if !self.vlm_state.using_jaguar()
-                                && let Ok(mut st) = self.shared_state.lock()
-                            {
-                                st.vlm_intro_tx_pcm.clear();
+                            if !self.vlm_state.using_jaguar() {
+                                self.vlm_state.vlm_pipe.clear_intro_tx();
                             }
                             self.persist_vlm_to_ini();
                         }
@@ -1372,10 +1780,8 @@ impl Mod4WinApp {
             }
             'N' => {
                 self.vlm_state.toggle_engine_mode();
-                if !self.vlm_state.using_jaguar()
-                    && let Ok(mut st) = self.shared_state.lock()
-                {
-                    st.vlm_intro_tx_pcm.clear();
+                if !self.vlm_state.using_jaguar() {
+                    self.vlm_state.vlm_pipe.clear_intro_tx();
                 }
                 self.persist_vlm_to_ini();
                 true
@@ -1393,13 +1799,12 @@ impl Mod4WinApp {
             }
             'R' => {
                 let allow_intro = {
-                    let mut st = self.shared_state.lock().unwrap();
-                    let stopped = !st.is_playing && !st.is_paused;
-                    if stopped {
-                        st.vlm_intro_tx_pcm.clear();
-                    }
-                    stopped
+                    let st = self.shared_state.lock().unwrap();
+                    !st.is_playing && !st.is_paused
                 };
+                if allow_intro {
+                    self.vlm_state.vlm_pipe.clear_intro_tx();
+                }
                 self.vlm_state.trigger_jagcd_intro(allow_intro);
                 true
             }
@@ -1455,7 +1860,7 @@ mod tests {
     fn test_smart_intro_and_avs_fallback_behavior() {
         let mut vlm = VlmState::new();
         // Lazy init guarantee: zero allocations / zero discovery on construction
-        assert!(vlm.jaguar_vm.is_none() && vlm.avs.is_none());
+        assert!(vlm.jaguar_worker.is_none() && vlm.avs.is_none());
 
         // 1. Verify built-in AVS fallback mode works with zero external ROMs
         vlm.force_avs = true;
@@ -1468,7 +1873,7 @@ mod tests {
         vlm.force_avs = false;
         vlm.ensure_initialized();
         if vlm.using_jaguar()
-            && vlm.jaguar_vm.as_ref().is_some_and(|vm| vm.has_bios())
+            && vlm.jaguar_worker.as_ref().is_some_and(|w| w.has_bios())
         {
             vlm.on_window_opened(false, true);
             assert!(
@@ -1502,6 +1907,7 @@ mod tests {
                 vlm.is_in_intro(),
                 "R while stopped must launch Jaguar Startup Intro"
             );
+            vlm.on_window_closed();
         }
     }
 }

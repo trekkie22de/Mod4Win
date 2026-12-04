@@ -1164,9 +1164,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             48000
         };
-        if let Ok(mut st) = shared_ui_state.lock() {
+        let (init_playing, init_paused) = if let Ok(mut st) = shared_ui_state.lock() {
             st.live_output_sample_rate = sample_rate;
-        }
+            #[cfg(feature = "vlm")]
+            st.vlm_pipe
+                .output_sample_rate
+                .store(sample_rate, Ordering::Relaxed);
+            (st.is_playing, st.is_paused)
+        } else {
+            (!no_gui, false)
+        };
+        #[cfg(feature = "vlm")]
+        let vlm_pipe_for_audio = Arc::clone(&shared_ui_state.lock().unwrap().vlm_pipe);
         let channels = if default_config.channels() > 0 {
             default_config.channels()
         } else {
@@ -1189,8 +1198,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             SampleFormat::F32 => {
                 let mut stereo_frames: Vec<(i16, i16)> = Vec::new();
                 let mut live_proc = LiveAudioProcessor::new(sample_rate);
-                let mut cached_playing = !no_gui;
-                let mut cached_paused = false;
+                let mut cached_playing = init_playing;
+                let mut cached_paused = init_paused;
                 let mut cached_stutter = false;
                 let mut cached_muted = [false; 32];
                 let mut pending_settings: Option<SoundSettings> = None;
@@ -1230,6 +1239,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             cached_stutter =
                                 ui.ini_config.authentic_stutter && ui.cpu_telemetry.buffer_underrun;
                             cached_muted = ui.channel_muted;
+                        } else {
+                            #[cfg(feature = "vlm")]
+                            live_proc.sync_vlm_pipe(&vlm_pipe_for_audio, cached_playing, cached_paused);
                         }
 
                         let num_frames = (data.len() / channels.max(1) as usize).max(1);
@@ -1290,8 +1302,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             SampleFormat::I16 => {
                 let mut stereo_frames: Vec<(i16, i16)> = Vec::new();
                 let mut live_proc = LiveAudioProcessor::new(sample_rate);
-                let mut cached_playing = !no_gui;
-                let mut cached_paused = false;
+                let mut cached_playing = init_playing;
+                let mut cached_paused = init_paused;
                 let mut cached_stutter = false;
                 let mut cached_muted = [false; 32];
                 let mut pending_settings: Option<SoundSettings> = None;
@@ -1331,6 +1343,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             cached_stutter =
                                 ui.ini_config.authentic_stutter && ui.cpu_telemetry.buffer_underrun;
                             cached_muted = ui.channel_muted;
+                        } else {
+                            #[cfg(feature = "vlm")]
+                            live_proc.sync_vlm_pipe(&vlm_pipe_for_audio, cached_playing, cached_paused);
                         }
 
                         let num_frames = (data.len() / channels.max(1) as usize).max(1);
@@ -1389,8 +1404,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             SampleFormat::U16 => {
                 let mut stereo_frames: Vec<(i16, i16)> = Vec::new();
                 let mut live_proc = LiveAudioProcessor::new(sample_rate);
-                let mut cached_playing = !no_gui;
-                let mut cached_paused = false;
+                let mut cached_playing = init_playing;
+                let mut cached_paused = init_paused;
                 let mut cached_stutter = false;
                 let mut cached_muted = [false; 32];
                 let mut pending_settings: Option<SoundSettings> = None;
@@ -1430,6 +1445,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             cached_stutter =
                                 ui.ini_config.authentic_stutter && ui.cpu_telemetry.buffer_underrun;
                             cached_muted = ui.channel_muted;
+                        } else {
+                            #[cfg(feature = "vlm")]
+                            live_proc.sync_vlm_pipe(&vlm_pipe_for_audio, cached_playing, cached_paused);
                         }
 
                         let num_frames = (data.len() / channels.max(1) as usize).max(1);

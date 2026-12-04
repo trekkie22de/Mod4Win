@@ -702,6 +702,21 @@ impl RiscCore {
             let imm1 = ((opcode >> 5) & 0x1F) as usize;
             let imm2 = (opcode & 0x1F) as usize;
 
+            // Exact cycle-skip fast-path for canonical Jaguar RISC interrupt-wait spin loops:
+            // `JR T, -2; NOP` (`0xD7E0, 0xE400`) or `JUMP T, (Rm); NOP` where `Rm == pc_this`.
+            // Modifies zero registers, zero flags, and zero memory until an external IRQ arrives.
+            if self.flags_retire_delay == 0
+                && !self.irq_recheck_pending
+                && !self.in_delay_slot
+                && imm2 == 0
+                && ((index == 53 && imm1 == 0x1F)
+                    || (index == 52 && self.get_reg(imm1) == pc_this))
+                && (self.fetch_opcode(self.pc, bus) >> 10) == 57
+            {
+                self.pc = pc_this;
+                break;
+            }
+
             self.exec_opcode(index, imm1, imm2, bus);
             cycles -= 1;
 

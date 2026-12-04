@@ -2,9 +2,9 @@
 //! der MOD4WIN 2.40 Beta Multi-Window-Oberflaeche.
 
 use std::collections::HashMap;
-#[cfg(feature = "vlm")]
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "vlm")]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -327,12 +327,9 @@ pub struct UiSharedState {
     pub vlm_open: bool,
     /// Aktive Hardware-Samplerate des Live-Audio-Ausgabegeräts (z. B. `44100` oder `48000` Hz).
     pub live_output_sample_rate: u32,
-    /// Kontinuierlicher `44.1 kHz` Post-Mixer-Stereo-PCM-Stream für `Jerry` I2S (`ians.s` 64-Bin-FFT) / AVS.
+    /// Dedizierter, vom GUI-Mutex entkoppelter Echtzeit-Audiokanal zwischen `cpal` und VLM/AVS.
     #[cfg(feature = "vlm")]
-    pub vlm_rx_pcm: VecDeque<(i16, i16)>,
-    /// Resampelter `Jerry`-Startup-Sound des Jaguar-BIOS-Intros (wird NUR im echten Stopp-Zustand abgespielt!).
-    #[cfg(feature = "vlm")]
-    pub vlm_intro_tx_pcm: VecDeque<(i16, i16)>,
+    pub vlm_pipe: Arc<super::live_audio::VlmAudioPipe>,
     pub channel_notes: [u8; 32],
     pub channel_insts: [u8; 32],
     pub channel_effects: [u16; 32],
@@ -462,9 +459,7 @@ impl UiSharedState {
             vlm_open: false,
             live_output_sample_rate: 48_000,
             #[cfg(feature = "vlm")]
-            vlm_rx_pcm: VecDeque::with_capacity(4096),
-            #[cfg(feature = "vlm")]
-            vlm_intro_tx_pcm: VecDeque::with_capacity(8192),
+            vlm_pipe: Arc::new(super::live_audio::VlmAudioPipe::new()),
             channel_notes: [0; 32],
             channel_insts: [0; 32],
             channel_effects: [0xFF00; 32],
@@ -2303,7 +2298,10 @@ impl Mod4WinApp {
             present_ids_scratch: Vec::with_capacity(8),
             single_instance: None,
             #[cfg(feature = "vlm")]
-            vlm_state: super::vlm_win::VlmState::from_ini(&initial_ini),
+            vlm_state: super::vlm_win::VlmState::from_ini_with_pipe(
+                &initial_ini,
+                Arc::clone(&st_clone.vlm_pipe),
+            ),
         }
     }
 
@@ -3282,8 +3280,8 @@ impl Mod4WinApp {
         if kind == WindowKind::Vlm {
             let (mod_playing, allow_intro) = if let Ok(mut st) = self.shared_state.lock() {
                 st.vlm_open = true;
-                st.vlm_rx_pcm.clear();
-                st.vlm_intro_tx_pcm.clear();
+                st.vlm_pipe.clear_all();
+                st.vlm_pipe.vlm_open.store(true, Ordering::Release);
                 (st.is_playing && !st.is_paused, !st.is_playing && !st.is_paused)
             } else {
                 (false, false)
@@ -3640,9 +3638,10 @@ impl Mod4WinApp {
                 #[cfg(feature = "vlm")]
                 WindowKind::Vlm => {
                     self.vlm_state.fullscreen = false;
+                    self.vlm_state.on_window_closed();
                     state.vlm_open = false;
-                    state.vlm_rx_pcm.clear();
-                    state.vlm_intro_tx_pcm.clear();
+                    state.vlm_pipe.vlm_open.store(false, Ordering::Release);
+                    state.vlm_pipe.clear_all();
                 }
                 WindowKind::SetupDialog => {
                     self.setup_edit_focus = SetupEditFocus::None;
