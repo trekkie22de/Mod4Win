@@ -71,6 +71,66 @@ fn attach_parent_console_if_needed(args: &[String]) {
     }
 }
 
+/// Echtzeit-Scheduling (`SCHED_FIFO`) für den `cpal_alsa_out`-Callback-Thread sowie
+/// Priority-Inversion-Schutz (`nice -10`) für den Haupt-/UI-Prozess unter Linux.
+#[cfg(target_os = "linux")]
+mod linux_rt {
+    use std::ffi::{c_int, c_long, c_ulong};
+
+    const SCHED_FIFO: c_int = 1;
+    const PRIO_PROCESS: c_int = 0;
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_GETTID: c_long = 186;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_GETTID: c_long = 178;
+    #[cfg(target_arch = "x86")]
+    const SYS_GETTID: c_long = 224;
+    #[cfg(target_arch = "arm")]
+    const SYS_GETTID: c_long = 224;
+    #[cfg(target_arch = "riscv64")]
+    const SYS_GETTID: c_long = 178;
+
+    #[repr(C)]
+    struct SchedParam {
+        sched_priority: c_int,
+    }
+
+    unsafe extern "C" {
+        fn pthread_self() -> c_ulong;
+        fn pthread_setschedparam(
+            thread: c_ulong,
+            policy: c_int,
+            param: *const SchedParam,
+        ) -> c_int;
+        fn setpriority(which: c_int, who: u32, prio: c_int) -> c_int;
+        fn syscall(num: c_long, ...) -> c_long;
+    }
+
+    /// Setzt beim Programmstart Best-Effort `setpriority(PRIO_PROCESS, 0, -10)` für den Hauptprozess,
+    /// damit der UI-Thread beim kurzen Halten von `seq.lock()` nicht von `nice -8`-Browser-Threads verdrängt wird.
+    #[inline]
+    pub fn boost_main_process_priority() {
+        unsafe {
+            let _ = setpriority(PRIO_PROCESS, 0, -10);
+        }
+    }
+
+    /// Hebt den aktuellen `cpal_alsa_out`-Audio-Thread auf `SCHED_FIFO` (`sched_priority = 65`) an;
+    /// fällt mangels `RLIMIT_RTPRIO` Best-Effort und komplett geräuschlos auf `setpriority(PRIO_PROCESS, tid, -15)` zurück.
+    #[inline]
+    pub fn promote_audio_callback_thread() {
+        unsafe {
+            let param = SchedParam { sched_priority: 65 };
+            if pthread_setschedparam(pthread_self(), SCHED_FIFO, &param) != 0 {
+                let tid = syscall(SYS_GETTID);
+                let who = if tid > 0 { tid as u32 } else { 0 };
+                let _ = setpriority(PRIO_PROCESS, who, -15);
+            }
+        }
+    }
+}
+
 fn create_idle_module() -> LoadedModule {
     let mut m = LoadedModule::default();
     m.patterns = vec![vec![[Note::default(); MAX_M4W_CHANNELS]; 64]];
@@ -672,6 +732,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    #[cfg(target_os = "linux")]
+    if !is_diff_suite_active {
+        linux_rt::boost_main_process_priority();
+    }
+
     let mut restored_from_state_saver = false;
     let mut cli_mol_playlist: Option<Vec<std::path::PathBuf>> = None;
     let mut restore_saved_playlist_only = false;
@@ -1129,10 +1194,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut cached_stutter = false;
                 let mut cached_muted = [false; 32];
                 let mut pending_settings: Option<SoundSettings> = None;
+                #[cfg(target_os = "linux")]
+                let mut rt_initialized = false;
 
                 device.build_output_stream(
                     stream_config,
                     move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                        #[cfg(target_os = "linux")]
+                        if !rt_initialized {
+                            rt_initialized = true;
+                            linux_rt::promote_audio_callback_thread();
+                        }
+
                         if finished_clone.load(Ordering::Relaxed) {
                             data.fill(0.0);
                             return;
@@ -1222,10 +1295,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut cached_stutter = false;
                 let mut cached_muted = [false; 32];
                 let mut pending_settings: Option<SoundSettings> = None;
+                #[cfg(target_os = "linux")]
+                let mut rt_initialized = false;
 
                 device.build_output_stream(
                     stream_config,
                     move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                        #[cfg(target_os = "linux")]
+                        if !rt_initialized {
+                            rt_initialized = true;
+                            linux_rt::promote_audio_callback_thread();
+                        }
+
                         if finished_clone.load(Ordering::Relaxed) {
                             data.fill(0);
                             return;
@@ -1313,10 +1394,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut cached_stutter = false;
                 let mut cached_muted = [false; 32];
                 let mut pending_settings: Option<SoundSettings> = None;
+                #[cfg(target_os = "linux")]
+                let mut rt_initialized = false;
 
                 device.build_output_stream(
                     stream_config,
                     move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
+                        #[cfg(target_os = "linux")]
+                        if !rt_initialized {
+                            rt_initialized = true;
+                            linux_rt::promote_audio_callback_thread();
+                        }
+
                         if finished_clone.load(Ordering::Relaxed) {
                             data.fill(32768);
                             return;
@@ -1524,6 +1613,45 @@ fn run_console_loop(finished: &Arc<AtomicBool>, sequencer_mutex: &Arc<Mutex<Sequ
         );
         use std::io::Write;
         std::io::stdout().flush().ok();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::linux_rt;
+    use std::ffi::{c_int, c_ulong};
+
+    #[repr(C)]
+    struct SchedParam {
+        sched_priority: c_int,
+    }
+
+    unsafe extern "C" {
+        fn pthread_self() -> c_ulong;
+        fn pthread_getschedparam(
+            thread: c_ulong,
+            policy: *mut c_int,
+            param: *mut SchedParam,
+        ) -> c_int;
+    }
+
+    #[test]
+    fn test_linux_rt_audio_thread_promotion_and_main_boost() {
+        let handle = std::thread::spawn(|| {
+            linux_rt::boost_main_process_priority();
+            linux_rt::promote_audio_callback_thread();
+
+            let mut policy: c_int = 0;
+            let mut param = SchedParam { sched_priority: 0 };
+            let rc = unsafe { pthread_getschedparam(pthread_self(), &mut policy, &mut param) };
+            assert_eq!(rc, 0);
+            // If CAP_SYS_NICE / RLIMIT_RTPRIO >= 65 is granted, policy must be SCHED_FIFO (1) @ prio 65;
+            // otherwise it cleanly fell back to SCHED_OTHER (0) with best-effort nice -15 without panicking.
+            if policy == 1 {
+                assert_eq!(param.sched_priority, 65);
+            }
+        });
+        handle.join().expect("RT helper thread must not panic");
     }
 }
 
