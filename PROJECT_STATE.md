@@ -33,7 +33,7 @@ Mod4Win/
 │   │   │   ├── main_win.rs     # Hauptfenster, Mini-Status & About-Dialog (Classic 2.40)
 │   │   │   ├── modern_skin.rs  # Modern Skin (Hi-Fi-Rack-Design & nativer rfd-Dialog)
 │   │   │   ├── vlm_win.rs      # Dual-Engine-Visualisierungsfenster (`V`: Atari Jaguar VLM-1 BYOR / Open-Source AVS)
-│   │   │   ├── open_dlg.rs     # Dual-Pane Commander Open-Dialog, Quick-Selection, .ZIP, .MOL & Online-MODLAND-Browser
+│   │   │   ├── open_dlg.rs     # Dual-Pane Commander Open-Dialog, Quick-Selection, .ZIP & .MOL
 │   │   │   ├── setup_dlg.rs    # Setup-Dialog, Direct-to-Disk WAV-Prompt & Verzeichnis-Browser
 │   │   │   ├── info_win.rs     # Module-Info (bm10) & Instrument-Info (bm11)
 │   │   │   ├── effects_win.rs  # 32-Kanal Echtzeit-Effekt- & Pegel-Matrix (bm12)
@@ -64,7 +64,7 @@ Mod4Win/
   * `2`: CPU Cubic (`fCPUCubic`, 16-Bit Integer-Spline-LUT)
   * `3`: FPU Cubic (`fFPUCubic`, exakte 80-Bit x87 Extended-Precision-Emulation)
   * `4..6`: IT2 Resonanzfilter (127-Tap Sinc / Linear / Cubic für `.IT`/`.UMX`)
-* **Engine-Modi & optionale Post-Filter:** Umschaltbar zwischen **Full Emulation** (100 % bit-identisch zu `PLAYER32.DLL`) und **Clean Mode**, ergänzt um einzeln schaltbare Post-Filter: `CLIP` (`F9`), `DC` De-Click (`F10`), `DH` Dolby Headphone Crossfeed (`F11`) und `AMI` Amiga-Paula-Tiefpass (`F12`).
+* **Engine-Modi, Direkt-Hotkeys & optionale Post-Filter:** Umschaltbar zwischen **Full Emulation** (100 % bit-identisch zu `PLAYER32.DLL`) und **Clean Mode**, Direkt-Hotkeys für `CLIP` (`F9`), `BPM` (`F10`), `Surround` (`F11`) und `IDO` (`F12`), sowie einzeln schaltbare Post-Filter `DC` (De-Click), `DH` (De-Hiss / Crossfeed) und `AMI` (Amiga-Paula-Tiefpass).
 * **Auto-PreAmp PeakSearch:** Asynchroner Vorab-Durchlauf im Hintergrund mit Fortschrittsanzeige (`PEAK SEARCH ... XX%`) und persistentem Cache in `MOD4WIN.PKS`.
 
 ### Benutzeroberfläche, Skins & Visualizer (`src/ui/`)

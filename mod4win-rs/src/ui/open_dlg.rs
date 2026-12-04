@@ -119,6 +119,7 @@ pub struct OpenDialogState {
     pub format_toggles: [bool; 5],
     /// Eingabemodus zum Speichern einer `.MOL`-Playlist (`Save`-Button)
     pub saving_mol: bool,
+    pub save_mol_fresh: bool,
     pub save_mol_name: String,
     /// Statuszeile unten (`12, 330, 532, 16`)
     pub status_msg: String,
@@ -159,6 +160,7 @@ impl OpenDialogState {
             filter_fresh: false,
             format_toggles: [true; 5],
             saving_mol: false,
+            save_mol_fresh: false,
             save_mol_name: "PLAYLIST.MOL".to_string(),
             status_msg: String::new(),
             type_ahead_buf: String::new(),
@@ -178,8 +180,9 @@ impl OpenDialogState {
         match &self.context {
             OpenBrowseContext::Directory(d) => {
                 let mut s = d.to_string_lossy().to_uppercase();
-                if !s.ends_with('\\') {
-                    s.push('\\');
+                let sep = std::path::MAIN_SEPARATOR;
+                if !s.ends_with(sep) {
+                    s.push(sep);
                 }
                 s
             }
@@ -1221,7 +1224,13 @@ impl Mod4WinApp {
         // Mitte (228, 310, 100, 16): Nur sichtbar, wenn gerade eine .MOL-Liste gespeichert wird!
         if self.open_dlg.saving_mol {
             draw_3d_panel(frame, dw, dh, 228, 310, 100, 16, true, col_black);
-            let mol_disp: String = format!("{}_", self.open_dlg.save_mol_name).chars().take(11).collect();
+            let with_cur = format!("{}_", self.open_dlg.save_mol_name);
+            let chars: Vec<char> = with_cur.chars().collect();
+            let mol_disp: String = if chars.len() > 11 {
+                chars[chars.len() - 11..].iter().collect()
+            } else {
+                chars.into_iter().collect()
+            };
             draw_oem_text(frame, dw, dh, 232, 312, &mol_disp, col_green);
         }
 
@@ -1500,7 +1509,7 @@ impl Mod4WinApp {
             if vx <= 20 || vx >= (OPEN_WINDOW_WIDTH as i32 - 20) {
                 self.close_window(WindowKind::OpenDialog);
             } else {
-                let _ = window.drag_window();
+                self.request_window_drag(window);
             }
             return;
         }
@@ -1792,6 +1801,7 @@ impl Mod4WinApp {
                     self.save_current_mol_playlist();
                 } else {
                     self.open_dlg.saving_mol = true;
+                    self.open_dlg.save_mol_fresh = true;
                     self.open_dlg.editing_filter = false;
                     self.open_dlg.editing_right_filter = false;
                 }

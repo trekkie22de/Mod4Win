@@ -237,7 +237,7 @@ impl Mod4WinApp {
                 self.hotkey_dlg.capturing = false;
                 self.close_window(WindowKind::HotkeyEditor);
             } else {
-                let _ = window.drag_window();
+                self.request_window_drag(window);
             }
             return;
         }
@@ -329,8 +329,42 @@ impl Mod4WinApp {
     // Komplette Original-Tastatursteuerung (Meilenstein 4)
     // =========================================================================
 
+    #[inline]
+    pub(crate) fn is_escape_key_event(event: &KeyEvent) -> bool {
+        matches!(&event.logical_key, Key::Named(NamedKey::Escape))
+            || matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape))
+            || matches!(&event.logical_key, Key::Character(s) if s == "\u{1b}")
+    }
+
+    fn normalized_logical_key(event: &KeyEvent) -> Key {
+        if Self::is_escape_key_event(event) {
+            return Key::Named(NamedKey::Escape);
+        }
+        if let Key::Character(s) = &event.logical_key {
+            match s.as_str() {
+                "\u{8}" => return Key::Named(NamedKey::Backspace),
+                "\u{7f}" => return Key::Named(NamedKey::Delete),
+                "\r" | "\n" => return Key::Named(NamedKey::Enter),
+                "\t" => return Key::Named(NamedKey::Tab),
+                " " => return Key::Named(NamedKey::Space),
+                _ => {}
+            }
+        }
+        if let PhysicalKey::Code(code) = event.physical_key {
+            match code {
+                KeyCode::Backspace => return Key::Named(NamedKey::Backspace),
+                KeyCode::Delete => return Key::Named(NamedKey::Delete),
+                KeyCode::Enter | KeyCode::NumpadEnter => return Key::Named(NamedKey::Enter),
+                KeyCode::Tab => return Key::Named(NamedKey::Tab),
+                _ => {}
+            }
+        }
+        event.logical_key.clone()
+    }
+
     pub(crate) fn key_event_to_vkey_and_name(event: &KeyEvent) -> Option<(u16, String)> {
-        match &event.logical_key {
+        let logical_key = Self::normalized_logical_key(event);
+        match &logical_key {
             Key::Named(NamedKey::Control)
             | Key::Named(NamedKey::Shift)
             | Key::Named(NamedKey::Alt)
@@ -373,7 +407,7 @@ impl Mod4WinApp {
                 _ => {}
             }
         }
-        if let Key::Character(ch) = &event.logical_key
+        if let Key::Character(ch) = &logical_key
             && let Some(c) = ch.chars().next() {
                 let up = c.to_ascii_uppercase();
                 if up.is_ascii_alphanumeric() {
@@ -627,7 +661,24 @@ impl Mod4WinApp {
             36 => {
                 self.info_inst_offset = self.info_inst_offset.saturating_sub(31);
             }
-            37..=40 => return false,
+            37 => {
+                self.info_inst_offset = self.info_inst_offset.saturating_sub(1);
+            }
+            38 => {
+                let max_inst = self.shared_state.lock().unwrap().instruments.len().max(1);
+                if self.info_inst_offset + 1 < max_inst {
+                    self.info_inst_offset += 1;
+                }
+            }
+            39 => {
+                self.info_inst_offset = self.info_inst_offset.saturating_sub(16);
+            }
+            40 => {
+                let max_inst = self.shared_state.lock().unwrap().instruments.len().max(1);
+                if self.info_inst_offset + 16 < max_inst {
+                    self.info_inst_offset += 16;
+                }
+            }
             41 => {
                 let max_inst = self.shared_state.lock().unwrap().instruments.len().max(1);
                 self.selected_instrument = (self.selected_instrument + 1).min(max_inst);
@@ -641,9 +692,10 @@ impl Mod4WinApp {
                     self.is_modern_skin(&st)
                 };
                 if is_modern {
-                    return false;
+                    self.toggle_window(event_loop, WindowKind::About);
+                } else {
+                    self.open_window(event_loop, WindowKind::About);
                 }
-                self.open_window(event_loop, WindowKind::About);
             }
             44 => {
                 self.cycle_skin_live();
@@ -672,7 +724,8 @@ impl Mod4WinApp {
     }
 
     pub(crate) fn handle_key_press(&mut self, event_loop: &ActiveEventLoop, event: &KeyEvent) {
-        let is_esc_key = matches!(&event.logical_key, Key::Named(NamedKey::Escape));
+        let logical_key = Self::normalized_logical_key(event);
+        let is_esc_key = matches!(&logical_key, Key::Named(NamedKey::Escape));
         if is_esc_key && event.repeat {
             return;
         }
@@ -686,7 +739,7 @@ impl Mod4WinApp {
                 return;
             }
             if action == ConfirmAction::DeleteFromDisk {
-                match &event.logical_key {
+                match &logical_key {
                     Key::Named(NamedKey::Enter)
                     | Key::Named(NamedKey::Escape)
                     | Key::Named(NamedKey::Space) => {
@@ -704,7 +757,7 @@ impl Mod4WinApp {
                 }
                 return;
             }
-            match &event.logical_key {
+            match &logical_key {
                 Key::Named(NamedKey::Enter) => {
                     self.confirm_action = None;
                     self.close_window(WindowKind::ConfirmDialog);
@@ -735,7 +788,7 @@ impl Mod4WinApp {
         // Kontextsensitives F1 (ohne Modifikatoren, außer während der Tastenzuweisung im Hotkey-Editor):
         // Öffnet den integrierten WinHelp-Viewer direkt beim Thema des aktiven Dialogfensters!
         if !event.repeat
-            && matches!(&event.logical_key, Key::Named(NamedKey::F1))
+            && matches!(&logical_key, Key::Named(NamedKey::F1))
             && !self.modifiers.state().control_key()
             && !self.modifiers.state().alt_key()
             && !self.modifiers.state().shift_key()
@@ -748,7 +801,7 @@ impl Mod4WinApp {
 
         // Wenn das Hilfe-Fenster (`HelpViewer`) geöffnet ist: Tastaturnavigation (Esc, Backspace, Pfeile, Bild auf/ab)
         if self.kind_to_id.contains_key(&WindowKind::HelpViewer) {
-            match &event.logical_key {
+            match &logical_key {
                 Key::Named(NamedKey::Escape) => {
                     self.mark_escape_consumed();
                     if self.help_dlg.popup_topic_id.is_some() {
@@ -796,7 +849,7 @@ impl Mod4WinApp {
                 self.mark_escape_consumed();
             }
             let is_fb = self.fsel_dlg.is_file_browse();
-            match &event.logical_key {
+            match &logical_key {
                 Key::Named(NamedKey::Escape) => {
                     self.close_window(WindowKind::FileSelectDialog);
                     return;
@@ -890,7 +943,7 @@ impl Mod4WinApp {
                 self.mark_escape_consumed();
             }
             if self.hotkey_dlg.capturing {
-                if matches!(&event.logical_key, Key::Named(NamedKey::Escape)) {
+                if matches!(&logical_key, Key::Named(NamedKey::Escape)) {
                     self.hotkey_dlg.capturing = false;
                     return;
                 }
@@ -922,7 +975,7 @@ impl Mod4WinApp {
                 }
                 return;
             } else {
-                match &event.logical_key {
+                match &logical_key {
                     Key::Named(NamedKey::Enter) => {
                         self.hotkey_dlg.capturing = true;
                         return;
@@ -981,7 +1034,7 @@ impl Mod4WinApp {
                 self.mark_escape_consumed();
             }
             if self.archive_dlg.more_arc_type.is_some() {
-                match &event.logical_key {
+                match &logical_key {
                     Key::Named(NamedKey::Enter) => {
                         self.commit_archive_more_subdialog();
                         return;
@@ -1038,7 +1091,7 @@ impl Mod4WinApp {
                     _ => return,
                 }
             } else if let Some(arc_row) = self.archive_dlg.edit_focus {
-                match &event.logical_key {
+                match &logical_key {
                     Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape) => {
                         self.archive_dlg.edit_focus = None;
                         return;
@@ -1095,7 +1148,7 @@ impl Mod4WinApp {
                     _ => return,
                 }
             } else {
-                match &event.logical_key {
+                match &logical_key {
                     Key::Named(NamedKey::Enter) => {
                         self.commit_archive_setup_ok();
                         return;
@@ -1129,7 +1182,7 @@ impl Mod4WinApp {
                 self.mark_escape_consumed();
             }
             if self.file_man_dlg.editing_target {
-                match &event.logical_key {
+                match &logical_key {
                     Key::Named(NamedKey::Enter) => {
                         self.file_man_dlg.editing_target = false;
                         self.execute_file_manager_ok();
@@ -1160,7 +1213,7 @@ impl Mod4WinApp {
                     _ => return,
                 }
             } else {
-                match &event.logical_key {
+                match &logical_key {
                     Key::Named(NamedKey::Enter) => {
                         self.execute_file_manager_ok();
                         return;
@@ -1230,7 +1283,7 @@ impl Mod4WinApp {
             if is_esc_key {
                 self.mark_escape_consumed();
             }
-            match &event.logical_key {
+            match &logical_key {
                 Key::Named(NamedKey::Enter) => {
                     self.commit_wav_ask_ok();
                     return;
@@ -1304,7 +1357,7 @@ impl Mod4WinApp {
             if is_esc_key {
                 self.mark_escape_consumed();
             }
-            match &event.logical_key {
+            match &logical_key {
                 Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape) => {
                     self.setup_edit_focus = SetupEditFocus::None;
                     return;
@@ -1374,7 +1427,7 @@ impl Mod4WinApp {
             if is_esc_key {
                 self.mark_escape_consumed();
             }
-            match &event.logical_key {
+            match &logical_key {
                 Key::Named(NamedKey::Escape) => {
                     self.cancel_setup_dialog();
                     return;
@@ -1384,13 +1437,7 @@ impl Mod4WinApp {
                     return;
                 }
                 Key::Named(NamedKey::Tab) => {
-                    let is_mod = {
-                        let st = self.shared_state.lock().unwrap();
-                        self.is_modern_skin(&st)
-                    };
-                    if !is_mod {
-                        self.setup_edit_focus = SetupEditFocus::RecPath;
-                    }
+                    self.setup_edit_focus = SetupEditFocus::RecPath;
                     return;
                 }
                 Key::Character(ch) if self.modifiers.state().alt_key() => {
@@ -1417,7 +1464,7 @@ impl Mod4WinApp {
             }
             if !event.repeat
                 && matches!(
-                    &event.logical_key,
+                    &logical_key,
                     Key::Named(NamedKey::Escape)
                         | Key::Named(NamedKey::Enter)
                         | Key::Named(NamedKey::Space)
@@ -1461,14 +1508,14 @@ impl Mod4WinApp {
             if !event.repeat {
                 let alt_down = self.modifiers.state().alt_key();
                 let ctrl_down = self.modifiers.state().control_key();
-                if alt_down && matches!(&event.logical_key, Key::Named(NamedKey::Enter)) {
+                if alt_down && matches!(&logical_key, Key::Named(NamedKey::Enter)) {
                     if let Some(ref w) = vlm_win {
                         self.toggle_vlm_fullscreen(w);
                     }
                     return;
                 }
                 if !alt_down && !ctrl_down {
-                    match &event.logical_key {
+                    match &logical_key {
                         Key::Named(NamedKey::ArrowLeft) => {
                             if self.vlm_state.is_editing() {
                                 self.vlm_state
@@ -1549,7 +1596,7 @@ impl Mod4WinApp {
             if is_esc_key {
                 self.mark_escape_consumed();
             }
-            match &event.logical_key {
+            match &logical_key {
                 Key::Named(NamedKey::Enter) => {
                     if self.open_dlg.saving_mol {
                         self.save_current_mol_playlist();
@@ -1560,6 +1607,7 @@ impl Mod4WinApp {
                 }
                 Key::Named(NamedKey::Escape) => {
                     self.open_dlg.saving_mol = false;
+                    self.open_dlg.save_mol_fresh = false;
                     self.open_dlg.editing_filter = false;
                     self.open_dlg.editing_right_filter = false;
                     self.open_dlg.filter_fresh = false;
@@ -1568,7 +1616,12 @@ impl Mod4WinApp {
                 }
                 Key::Named(NamedKey::Backspace) => {
                     if self.open_dlg.saving_mol {
-                        self.open_dlg.save_mol_name.pop();
+                        if self.open_dlg.save_mol_fresh {
+                            self.open_dlg.save_mol_name.clear();
+                            self.open_dlg.save_mol_fresh = false;
+                        } else {
+                            self.open_dlg.save_mol_name.pop();
+                        }
                     } else if self.open_dlg.filter_fresh {
                         self.open_dlg.filter_mask.clear();
                         self.open_dlg.filter_fresh = false;
@@ -1579,6 +1632,10 @@ impl Mod4WinApp {
                 }
                 Key::Named(NamedKey::Space) => {
                     if self.open_dlg.saving_mol {
+                        if self.open_dlg.save_mol_fresh {
+                            self.open_dlg.save_mol_name.clear();
+                            self.open_dlg.save_mol_fresh = false;
+                        }
                         if self.open_dlg.save_mol_name.len() < 32 {
                             self.open_dlg.save_mol_name.push(' ');
                         }
@@ -1596,8 +1653,14 @@ impl Mod4WinApp {
                 Key::Character(ch) => {
                     for c in ch.chars() {
                         if !c.is_control() {
-                            if self.open_dlg.saving_mol && self.open_dlg.save_mol_name.len() < 32 {
-                                self.open_dlg.save_mol_name.push(c.to_ascii_uppercase());
+                            if self.open_dlg.saving_mol {
+                                if self.open_dlg.save_mol_fresh {
+                                    self.open_dlg.save_mol_name.clear();
+                                    self.open_dlg.save_mol_fresh = false;
+                                }
+                                if self.open_dlg.save_mol_name.len() < 32 {
+                                    self.open_dlg.save_mol_name.push(c.to_ascii_uppercase());
+                                }
                             } else if self.open_dlg.editing_filter
                                 || self.open_dlg.editing_right_filter
                             {
@@ -1644,7 +1707,7 @@ impl Mod4WinApp {
                 && ctrl
                 && !shift
                 && !alt
-                && let Key::Character(ch) = &event.logical_key
+                && let Key::Character(ch) = &logical_key
                 && ch.eq_ignore_ascii_case("a")
             {
                 if self.open_dlg.active_list == 2 {
@@ -1669,7 +1732,7 @@ impl Mod4WinApp {
 
             // Alt-Mnemonics & Alt+F1/F2/F3 (`newopen.pas` Zeilen 2036-2065)
             if alt && !ctrl {
-                match &event.logical_key {
+                match &logical_key {
                     Key::Named(NamedKey::F1) => {
                         self.open_dlg.active_list = 0;
                         self.open_dlg.open_selection_mask(false, false);
@@ -1701,6 +1764,7 @@ impl Mod4WinApp {
                             }
                             'S' => {
                                 self.open_dlg.saving_mol = true;
+                                self.open_dlg.save_mol_fresh = true;
                                 self.open_dlg.editing_filter = false;
                                 self.open_dlg.editing_right_filter = false;
                             }
@@ -1749,7 +1813,7 @@ impl Mod4WinApp {
                 }
             }
 
-            match &event.logical_key {
+            match &logical_key {
                 Key::Named(NamedKey::Escape) => {
                     self.open_dlg.saving_mol = false;
                     self.open_dlg.editing_filter = false;
@@ -2097,7 +2161,7 @@ impl Mod4WinApp {
             !is_modern && self.kind_to_id.contains_key(&WindowKind::QuickSelect);
 
         if !classic_input && ctrl && !shift && !alt
-            && let Key::Character(ch) = &event.logical_key
+            && let Key::Character(ch) = &logical_key
             && ch.eq_ignore_ascii_case("a")
         {
             if is_modern_playlist_open || is_classic_quick_select {
@@ -2133,7 +2197,7 @@ impl Mod4WinApp {
 
             // Alt-Mnemonics für Sortierung (`MULBOX.PAS` Zeilen 332-354: Alt+N / Alt+O = Order, Alt+A = Name, Alt+E = Ext)
             if alt && !ctrl
-                && let Key::Character(ch) = &event.logical_key
+                && let Key::Character(ch) = &logical_key
             {
                 let c = ch.chars().next().unwrap_or('\0').to_ascii_uppercase();
                 match c {
@@ -2145,7 +2209,7 @@ impl Mod4WinApp {
                 return;
             }
 
-            match &event.logical_key {
+            match &logical_key {
                 Key::Named(NamedKey::Delete) | Key::Named(NamedKey::F7) => {
                     if is_modern_playlist_focused {
                         self.remove_selected_modern_playlist_items();
@@ -2250,14 +2314,14 @@ impl Mod4WinApp {
                     } else {
                         let (_, _, vis_rows, vis_cols, ..) =
                             self.classic_quick_select_layout(total_len);
-                        match &event.logical_key {
+                        match &logical_key {
                             Key::Named(NamedKey::PageUp) | Key::Named(NamedKey::PageDown) => {
                                 (vis_rows * vis_cols).max(1)
                             }
                             _ => vis_rows.max(1),
                         }
                     };
-                    let new_pos = match &event.logical_key {
+                    let new_pos = match &logical_key {
                         Key::Named(NamedKey::ArrowUp) => cur_pos.saturating_sub(1),
                         Key::Named(NamedKey::ArrowDown) => (cur_pos + 1).min(total_len - 1),
                         Key::Named(NamedKey::ArrowLeft) if is_classic_quick_select => {
@@ -2277,7 +2341,7 @@ impl Mod4WinApp {
                     };
                     if is_modern_playlist_focused
                         && matches!(
-                            &event.logical_key,
+                            &logical_key,
                             Key::Named(NamedKey::ArrowLeft) | Key::Named(NamedKey::ArrowRight)
                         )
                     {
@@ -2404,6 +2468,81 @@ impl Mod4WinApp {
                 }
             }
 
+        // Offenes Classic File-Popup-Menü (`F`): Tastaturnavigation, `F` zum Schließen sowie `F5`–`F8`-Durchreichung
+        if self.file_menu_open {
+            if event.repeat
+                && !matches!(
+                    &logical_key,
+                    Key::Named(NamedKey::ArrowUp) | Key::Named(NamedKey::ArrowDown)
+                )
+            {
+                return;
+            }
+            match &logical_key {
+                Key::Named(NamedKey::ArrowUp) => {
+                    let cur = self.file_menu_hover.unwrap_or(0);
+                    self.file_menu_hover = Some(if cur == 0 { 3 } else { cur - 1 });
+                    return;
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    let cur = self.file_menu_hover.unwrap_or(0);
+                    self.file_menu_hover = Some((cur + 1) % 4);
+                    return;
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let row = self.file_menu_hover.unwrap_or(0);
+                    self.file_menu_open = false;
+                    self.file_menu_hover = None;
+                    self.close_window(WindowKind::FileMenu);
+                    let act_id = 24 + (row.min(3) as u8);
+                    let _ = self.execute_hotkey_event(event_loop, act_id);
+                    return;
+                }
+                Key::Named(NamedKey::F5)
+                | Key::Named(NamedKey::F6)
+                | Key::Named(NamedKey::F7)
+                | Key::Named(NamedKey::F8) => {
+                    self.file_menu_open = false;
+                    self.file_menu_hover = None;
+                    self.close_window(WindowKind::FileMenu);
+                }
+                Key::Character(ch) if !ctrl && !alt => {
+                    let cu = ch.chars().next().unwrap_or('\0').to_ascii_uppercase();
+                    if cu == 'F' {
+                        self.file_menu_open = false;
+                        self.file_menu_hover = None;
+                        self.close_window(WindowKind::FileMenu);
+                        return;
+                    }
+                    let mnem_act = if self.locale.is_german() {
+                        match cu {
+                            'K' => Some(24),
+                            'B' => Some(25),
+                            'V' => Some(26),
+                            'L' => Some(27),
+                            _ => None,
+                        }
+                    } else {
+                        match cu {
+                            'C' => Some(24),
+                            'M' => Some(25),
+                            'R' => Some(26),
+                            'D' => Some(27),
+                            _ => None,
+                        }
+                    };
+                    if let Some(act_id) = mnem_act {
+                        self.file_menu_open = false;
+                        self.file_menu_hover = None;
+                        self.close_window(WindowKind::FileMenu);
+                        let _ = self.execute_hotkey_event(event_loop, act_id);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // Offene Popups/Menüs (`SysMenu`, `FileMenu`, `About`) zuerst per Escape schließen,
         // bevor die Hotkey-Tabelle `ESCAPE -> Stop playback` auslöst.
         if is_esc_key {
@@ -2457,7 +2596,7 @@ impl Mod4WinApp {
                     .map(|hk| hk.action_id)
             };
             if let Some(act_id) = matched_action_id {
-                let repeatable = matches!(act_id, 4..=7 | 33..=36 | 41..=42);
+                let repeatable = matches!(act_id, 4..=7 | 33..=42);
                 if event.repeat && !repeatable {
                     return;
                 }
@@ -2544,7 +2683,7 @@ impl Mod4WinApp {
         }
 
         // Zusätzliche Fallback-Tastenkürzel, falls `ini_config.hotkeys` leer ist:
-        if let Key::Character(ch) = &event.logical_key
+        if let Key::Character(ch) = &logical_key
             && !ctrl
             && !alt
         {
@@ -2574,7 +2713,7 @@ impl Mod4WinApp {
             return;
         }
 
-        match &event.logical_key {
+        match &logical_key {
             // Space = Play
             Key::Named(NamedKey::Space) if !event.repeat => {
                 self.trigger_play_or_hdd_record(event_loop);

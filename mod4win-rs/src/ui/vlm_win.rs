@@ -206,7 +206,6 @@ impl JaguarWorker {
             }
         }
 
-        let field_dur = Duration::from_nanos(NTSC_FIELD_NS);
         let mut next_deadline: Option<Instant> = None;
         let mut pending_preset: Option<(usize, usize)> = None;
         let mut button_hold_frames = [0u8; 21];
@@ -357,9 +356,9 @@ impl JaguarWorker {
                 }
             }
 
-            // Pre-roll 9 fields (~95 ms of post-SMODE audio) right on intro boot so `cpal`
-            // immediately gets a full jitter cushion without blocking the main GUI thread!
-            let steps = if just_booted_intro { 9usize } else { 1usize };
+            // Pre-roll 12 fields (~145 ms of post-SMODE audio) right on intro boot so `cpal`
+            // starts with a comfortable ~62 ms jitter cushion above `prebuf_min` (~83 ms)!
+            let steps = if just_booted_intro { 12usize } else { 1usize };
             intro_tx_scratch.clear();
 
             for _ in 0..steps {
@@ -441,12 +440,21 @@ impl JaguarWorker {
                 }
             }
 
+            let field_dur = vm.last_field_duration();
             let now = Instant::now();
-            next_deadline = Some(match next_deadline {
-                Some(dl) if !just_booted_intro && now.saturating_duration_since(dl) < Duration::from_millis(120) => {
-                    dl + field_dur
+            next_deadline = Some(if just_booted_intro {
+                now + field_dur
+            } else if let Some(dl) = next_deadline {
+                let next = dl + field_dur;
+                if now.saturating_duration_since(next) > Duration::from_millis(100) {
+                    // Resync immediately (`now`, NOT `now + field_dur`) so a transient OS stall
+                    // never injects a 16.6 ms dead sleep while catching up!
+                    now
+                } else {
+                    next
                 }
-                _ => now + field_dur,
+            } else {
+                now + field_dur
             });
         }
     }
@@ -1642,7 +1650,7 @@ impl Mod4WinApp {
                 self.toggle_vlm_fullscreen(window);
                 return;
             }
-            let _ = window.drag_window();
+            self.request_window_drag(window);
             return;
         }
 

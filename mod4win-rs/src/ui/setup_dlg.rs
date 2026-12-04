@@ -1239,16 +1239,6 @@ impl Mod4WinApp {
             let old_playlist = st.playlist.clone();
             let old_idx = st.playlist_idx;
             let old_pos = st.curr_pos;
-            let live_declick = st.sound_settings.declick();
-            let live_amiga = st.sound_settings.amiga_filter();
-            let live_dehiss = if st.dehiss_auto_disabled {
-                st.ini_config.dehiss
-            } else {
-                st.sound_settings.dehiss()
-            };
-            self.setup_cfg.declick = live_declick;
-            self.setup_cfg.amiga_filter = live_amiga;
-            self.setup_cfg.dehiss = live_dehiss;
             st.ini_config = self.setup_cfg.clone();
             st.ini_config.hotkeys = old_hotkeys;
             for (k, v) in old_peaks {
@@ -1359,7 +1349,7 @@ impl Mod4WinApp {
             if vx <= 20 || vx >= (SETUP_WINDOW_WIDTH as i32 - 20) {
                 self.cancel_setup_dialog();
             } else {
-                let _ = window.drag_window();
+                self.request_window_drag(window);
             }
             return;
         }
@@ -1705,7 +1695,7 @@ impl Mod4WinApp {
             if vx <= 20 || vx >= (ASK_WINDOW_WIDTH as i32 - 20) {
                 self.close_window(WindowKind::WavAskDialog);
             } else {
-                let _ = window.drag_window();
+                self.request_window_drag(window);
             }
             return;
         }
@@ -1807,7 +1797,7 @@ impl Mod4WinApp {
             if vx <= 20 || vx >= (win_w - 20) {
                 self.close_window(WindowKind::FileSelectDialog);
             } else {
-                let _ = window.drag_window();
+                self.request_window_drag(window);
             }
             return;
         }

@@ -2162,6 +2162,7 @@ pub struct Mod4WinApp {
     pub(crate) modifiers: Modifiers,
     pub(crate) scale_factor: f64,
     pub(crate) preamp_dragging: bool,
+    pub(crate) pending_window_drag: std::cell::Cell<Option<(WindowId, (f64, f64))>>,
     pub(crate) pending_right_click_close: Option<WindowKind>,
     pub(crate) pressed_btn: Option<PressedButton>,
     pub(crate) pressed_btn_tracker: Option<(PressedButton, Instant, Instant)>,
@@ -2279,6 +2280,7 @@ impl Mod4WinApp {
             modifiers: Modifiers::default(),
             scale_factor: init_scale,
             preamp_dragging: false,
+            pending_window_drag: std::cell::Cell::new(None),
             pending_right_click_close: None,
             pressed_btn: None,
             pressed_btn_tracker: None,
@@ -2353,22 +2355,29 @@ impl Mod4WinApp {
         }
     }
 
-    /// Sammelt alle aktuell geöffneten persistenten Unterfenster für `OpenWindows=` in `MOD4WIN.INI`.
+    /// Sammelt alle aktuell geöffneten nicht-modalen Begleitfenster für `OpenWindows=` in `MOD4WIN.INI`.
     pub(crate) fn collect_open_window_keys(&self) -> Vec<String> {
+        let is_modern = self
+            .shared_state
+            .lock()
+            .map(|st| self.is_modern_skin(&st))
+            .unwrap_or(false);
         const PERSISTENT_KINDS: &[WindowKind] = &[
             WindowKind::ModuleInfo,
             WindowKind::InstrumentInfo,
             WindowKind::Effects,
             WindowKind::EffectsHelp,
             WindowKind::QuickSelect,
-            WindowKind::OpenDialog,
-            WindowKind::SetupDialog,
             WindowKind::HelpViewer,
             #[cfg(feature = "vlm")]
             WindowKind::Vlm,
         ];
         let mut keys = Vec::new();
         for &kind in PERSISTENT_KINDS {
+            // Im Classic-Skin ist QuickSelect ein modaler Popup-Dialog; im Modern-Skin das persistente Playlist-Dock.
+            if kind == WindowKind::QuickSelect && !is_modern {
+                continue;
+            }
             if self.is_window_open(kind) {
                 keys.push(self.window_ini_key(kind).to_string());
             }
@@ -2673,7 +2682,7 @@ impl Mod4WinApp {
             WindowKind::ArchiveSetup => (ARCHIVE_WINDOW_WIDTH, ARCHIVE_WINDOW_HEIGHT),
             WindowKind::About => (MAIN_WINDOW_WIDTH, MAIN_WINDOW_HEIGHT),
             WindowKind::HelpViewer => (HELP_WINDOW_WIDTH, HELP_WINDOW_HEIGHT),
-            WindowKind::FileMenu => (212, 68),
+            WindowKind::FileMenu => (224, 68),
             WindowKind::ConfirmDialog => (398, 124),
             #[cfg(feature = "vlm")]
             WindowKind::Vlm => {
@@ -2715,24 +2724,44 @@ impl Mod4WinApp {
                     }
                 }
                 WindowKind::ModuleInfo | WindowKind::InstrumentInfo => {
-                    return (w, h, "[10 + 12] Module & Instrument Info".to_string());
+                    let t = if self.locale.is_german() {
+                        "Modul- & Instrument-Info"
+                    } else {
+                        "Module & Instrument Info"
+                    };
+                    return (w, h, t.to_string());
                 }
                 WindowKind::Effects => {
                     let num_ch = state.num_channels.clamp(4, 32) as u32;
-                    return (w, h, format!("[11] Effects Analyzer (Channels 1-{})", num_ch));
+                    let t = if self.locale.is_german() {
+                        format!("Effekt-Analysator (Kanäle 1-{})", num_ch)
+                    } else {
+                        format!("Effects Analyzer (Channels 1-{})", num_ch)
+                    };
+                    return (w, h, t);
                 }
                 WindowKind::QuickSelect | WindowKind::OpenDialog => {
                     return (w, h, "Playlist Dock (Drag & Drop / .ZIP / .MOL)".to_string());
                 }
                 WindowKind::SetupDialog => {
-                    return (w, h, "[13] MOD4WIN Setup".to_string());
+                    let t = if self.locale.is_german() {
+                        "MOD4WIN Einstellungen"
+                    } else {
+                        "MOD4WIN Setup"
+                    };
+                    return (w, h, t.to_string());
                 }
                 WindowKind::About => {
-                    return (w, h, crate::APP_ABOUT_MODERN_TITLE.to_string());
+                    let t = if self.locale.is_german() {
+                        crate::APP_ABOUT_MODERN_TITLE_DE
+                    } else {
+                        crate::APP_ABOUT_MODERN_TITLE
+                    };
+                    return (w, h, t.to_string());
                 }
                 #[cfg(feature = "vlm")]
                 WindowKind::Vlm => {
-                    return (w, h, "[16] Visualizer (VLM-1 / AVS)".to_string());
+                    return (w, h, "MOD4WIN Visualizer (VLM-1 / AVS)".to_string());
                 }
                 _ => {}
             }
@@ -3227,9 +3256,7 @@ impl Mod4WinApp {
     /// Liefert den aktuell obersten modalen Dialog (`MakeDlg` / `Parent^.Disable` in `MULBOX.PAS` & `newopen.pas`),
     /// der Tastatureingaben und Mausklicks auf dahinterliegende Fenster exklusiv abfängt.
     pub(crate) fn topmost_modal_dialog(&self, is_modern: bool) -> Option<WindowKind> {
-        if self.kind_to_id.contains_key(&WindowKind::ConfirmDialog)
-            || (is_modern && self.confirm_action.is_some())
-        {
+        if self.kind_to_id.contains_key(&WindowKind::ConfirmDialog) {
             return Some(WindowKind::ConfirmDialog);
         }
         let modal_stack_top = [
@@ -3261,6 +3288,11 @@ impl Mod4WinApp {
 
     pub(crate) fn open_window(&mut self, event_loop: &ActiveEventLoop, kind: WindowKind) {
         let kind = self.canonical_window_kind(kind);
+        if kind != WindowKind::FileMenu && self.file_menu_open {
+            self.file_menu_open = false;
+            self.file_menu_hover = None;
+            self.close_window(WindowKind::FileMenu);
+        }
         if !matches!(kind, WindowKind::HelpViewer | WindowKind::FileMenu | WindowKind::ConfirmDialog) {
             self.active_window_kind = kind;
         }
@@ -3271,10 +3303,16 @@ impl Mod4WinApp {
                 return;
             }
 
-        if kind == WindowKind::ModuleInfo
+        if matches!(kind, WindowKind::ModuleInfo | WindowKind::InstrumentInfo)
             && let Ok(mut st) = self.shared_state.lock()
         {
             st.info_scroll_epoch = Instant::now();
+            if self.selected_instrument <= 1
+                && st.instruments.first().is_some_and(|ins| ins.length <= 0)
+                && let Some(first_real) = st.instruments.iter().position(|ins| ins.length > 0)
+            {
+                self.selected_instrument = first_real + 1;
+            }
         }
         #[cfg(feature = "vlm")]
         if kind == WindowKind::Vlm {
@@ -3482,6 +3520,9 @@ impl Mod4WinApp {
         };
         if kind != WindowKind::Main {
             hide_win32_window_from_taskbar(&window);
+        }
+        if let Some((px, py)) = saved_pos {
+            window.set_outer_position(super::winit::dpi::PhysicalPosition::new(px.max(0), py.max(0)));
         }
 
         // Sicherstellen, dass die physische Innengröße exakt phys_w x phys_h beträgt (1.00 = 1:1 physische Pixel!)
@@ -3740,17 +3781,58 @@ impl Mod4WinApp {
         }
         #[cfg(target_os = "linux")]
         {
-            let mixer_cmd = {
+            let custom_cmd = {
                 let st = self.shared_state.lock().unwrap();
                 let m = st.ini_config.mixer_path.trim();
-                if m.is_empty() || m.eq_ignore_ascii_case("sndvol.exe") {
-                    "pavucontrol".to_string()
+                if m.is_empty()
+                    || m.eq_ignore_ascii_case("sndvol.exe")
+                    || m.eq_ignore_ascii_case("alsamixer")
+                {
+                    None
                 } else {
-                    m.to_string()
+                    Some(m.to_string())
                 }
             };
-            if std::process::Command::new(&mixer_cmd).spawn().is_err() {
-                let _ = std::process::Command::new("alsamixer").spawn();
+            let mut launched = false;
+            if let Some(ref cmd) = custom_cmd {
+                launched = std::process::Command::new(cmd).spawn().is_ok();
+            }
+            if !launched {
+                for gui_mix in ["pwvucontrol", "pavucontrol", "qasmixer"] {
+                    if std::process::Command::new(gui_mix).spawn().is_ok() {
+                        launched = true;
+                        break;
+                    }
+                }
+            }
+            if !launched {
+                for (term, flag) in [
+                    ("xdg-terminal-exec", ""),
+                    ("x-terminal-emulator", "-e"),
+                    ("ptyxis", "--"),
+                    ("kgx", "--"),
+                    ("gnome-terminal", "--"),
+                    ("konsole", "-e"),
+                    ("xfce4-terminal", "-x"),
+                    ("kitty", "-e"),
+                    ("alacritty", "-e"),
+                    ("xterm", "-e"),
+                ] {
+                    let mut c = std::process::Command::new(term);
+                    if !flag.is_empty() {
+                        c.arg(flag);
+                    }
+                    c.arg("alsamixer");
+                    if c.spawn().is_ok() {
+                        launched = true;
+                        break;
+                    }
+                }
+            }
+            if !launched
+                && let Ok(mut st) = self.shared_state.lock()
+            {
+                st.set_status_banner("NO GUI MIXER FOUND".to_string());
             }
         }
     }
@@ -3790,6 +3872,25 @@ impl Mod4WinApp {
         }
     }
 
+    /// Startet ein Fenster-Ziehen erst ab >= 4 px Mausbewegung bei gehaltener linker Maustaste,
+    /// damit einfache Fokusklicks und Doppelklicks unter X11-Window-Managern keinen `_NET_WM_MOVERESIZE`-Grab auslösen.
+    pub(crate) fn request_window_drag(&self, window: &Arc<Window>) {
+        #[cfg(feature = "retro-win32")]
+        {
+            let _ = window.drag_window();
+        }
+        #[cfg(not(feature = "retro-win32"))]
+        {
+            let wid = window.id();
+            let start_pos = self
+                .windows
+                .get(&wid)
+                .map(|s| s.mouse_pos)
+                .unwrap_or((0.0, 0.0));
+            self.pending_window_drag.set(Some((wid, start_pos)));
+        }
+    }
+
     /// Prüft anhand von `MoveOnClick` im Setup, ob ein Fenster auch außerhalb der Titelleiste gezogen werden darf.
     pub(crate) fn drag_window_if_allowed(&self, vy: i32, window: &Arc<Window>) {
         let allow_anywhere = self
@@ -3798,7 +3899,7 @@ impl Mod4WinApp {
             .map(|st| st.ini_config.move_on_click || st.ini_config.full_window_move)
             .unwrap_or(true);
         if vy <= 18 || allow_anywhere {
-            let _ = window.drag_window();
+            self.request_window_drag(window);
         }
     }
 
@@ -4127,7 +4228,7 @@ impl Mod4WinApp {
                 WindowKind::About => {
                     if button == MouseButton::Left {
                         if vy < 24 && vx < (MODERN_ABOUT_W as i32 - 26) {
-                            let _ = window.drag_window();
+                            self.request_window_drag(window);
                         } else {
                             self.close_window(WindowKind::About);
                         }
@@ -4334,7 +4435,7 @@ impl Mod4WinApp {
                 if vy <= 18 && vx >= (EFF_WINDOW_WIDTH as i32 - 20) {
                     self.close_window(WindowKind::EffectsHelp);
                 } else {
-                    let _ = window.drag_window();
+                    self.request_window_drag(window);
                 }
             }
             WindowKind::QuickSelect => {
@@ -4359,7 +4460,7 @@ impl Mod4WinApp {
             }
             WindowKind::About => {
                 if vy <= 18 && vx > 20 && vx < (MAIN_WINDOW_WIDTH as i32 - 20) {
-                    let _ = window.drag_window();
+                    self.request_window_drag(window);
                 } else {
                     self.close_window(WindowKind::About);
                 }
@@ -4369,7 +4470,7 @@ impl Mod4WinApp {
                 match self.help_dlg.handle_click(vx, vy, &self.assets) {
                     HelpClickResult::CloseWindow => self.close_window(WindowKind::HelpViewer),
                     HelpClickResult::DragWindow => {
-                        let _ = window.drag_window();
+                        self.request_window_drag(window);
                     }
                     HelpClickResult::Handled => {}
                 }
@@ -4566,6 +4667,7 @@ impl ApplicationHandler for Mod4WinApp {
                 self.bring_all_windows_to_front(id);
             }
             WindowEvent::Focused(false) => {
+                self.pending_window_drag.set(None);
                 if kind == WindowKind::Main {
                     self.suppress_escape_stop = false;
                     self.preamp_dragging = false;
@@ -4737,6 +4839,20 @@ impl ApplicationHandler for Mod4WinApp {
                 self.modifiers = new_mods;
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if let Some((drag_id, (sx, sy))) = self.pending_window_drag.get()
+                    && drag_id == id
+                {
+                    let dx = position.x - sx;
+                    let dy = position.y - sy;
+                    if dx * dx + dy * dy >= 16.0 {
+                        self.pending_window_drag.set(None);
+                        if let Some(surf) = self.windows.get_mut(&id) {
+                            surf.mouse_pos = (position.x, position.y);
+                            let _ = surf.window.drag_window();
+                        }
+                        return;
+                    }
+                }
                 let mut drag_vy = None;
                 let mut playlist_drag_vy = None;
                 let mut virt_pos = None;
@@ -4813,7 +4929,7 @@ impl ApplicationHandler for Mod4WinApp {
                     self.update_modern_playlist_reorder_drag(vy);
                 } else if let Some((vx, vy)) = virt_pos {
                     if kind == WindowKind::FileMenu {
-                        self.file_menu_hover = if (0..=212).contains(&vx) && (3..=62).contains(&vy) {
+                        self.file_menu_hover = if (0..=224).contains(&vx) && (3..=62).contains(&vy) {
                             Some(((vy - 3) / 15).clamp(0, 3) as usize)
                         } else {
                             None
@@ -4895,6 +5011,7 @@ impl ApplicationHandler for Mod4WinApp {
             } => {
                 if elem_state == ElementState::Released {
                     if button == MouseButton::Left {
+                        self.pending_window_drag.set(None);
                         self.preamp_dragging = false;
                         self.playlist_scroll_dragging = false;
                         self.finish_modern_playlist_reorder_drag();
@@ -5199,10 +5316,7 @@ impl ApplicationHandler for Mod4WinApp {
                 ..
             } => {
                 if event.state == ElementState::Released {
-                    if matches!(
-                        &event.logical_key,
-                        super::winit::keyboard::Key::Named(super::winit::keyboard::NamedKey::Escape)
-                    ) {
+                    if Self::is_escape_key_event(&event) {
                         self.suppress_escape_stop = false;
                     }
                 } else if event.state == ElementState::Pressed && !is_synthetic {
@@ -5438,7 +5552,7 @@ mod tests {
         assert_eq!(app.window_base_size(WindowKind::InstrumentInfo, SkinMode::Modern, &st_mod), (580, 406));
         assert_eq!(app.window_base_size(WindowKind::QuickSelect, SkinMode::Modern, &st_mod), (580, 225));
         assert_eq!(app.window_base_size(WindowKind::OpenDialog, SkinMode::Modern, &st_mod), (580, 225));
-        assert_eq!(app.window_base_size(WindowKind::SetupDialog, SkinMode::Modern, &st_mod), (530, 505));
+        assert_eq!(app.window_base_size(WindowKind::SetupDialog, SkinMode::Modern, &st_mod), (530, 518));
         assert_eq!(app.window_base_size(WindowKind::About, SkinMode::Modern, &st_mod), (360, 185));
 
         for kind in [

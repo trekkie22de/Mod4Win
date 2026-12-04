@@ -779,7 +779,7 @@ pub fn load_module(data: &[u8]) -> Result<LoadedModule, u16> {
 /// Lädt ein unterstütztes Tracker-Modul unter Berücksichtigung einer optionalen Dateiendung.
 pub fn load_module_with_ext(data: &[u8], ext: Option<&str>) -> Result<LoadedModule, u16> {
     let data = unwrap_umx(data).unwrap_or(data);
-    match detect_module_type_with_ext(data, ext) {
+    let mut m = match detect_module_type_with_ext(data, ext) {
         Some(ModType::IT) => load_it(data),
         Some(ModType::FT2) => load_xm(data),
         Some(ModType::S3M) => load_s3m(data),
@@ -792,7 +792,37 @@ pub fn load_module_with_ext(data: &[u8], ext: Option<&str>) -> Result<LoadedModu
         Some(ModType::ProTr | ModType::StarTr | ModType::Ftrk | ModType::NoiseTr) => load_mod(data),
         Some(ModType::ULT | ModType::DMF) => Err(ID_INV_MOD_FILE),
         None => Err(ID_NO_MOD_FILE),
+    }?;
+
+    // Metadaten-Ergänzung für das Info-Fenster (`DETAILS.PAS`, berührt keinerlei DSP-/Sequencer-Zustand):
+    if m.state.mi.diff_patterns == 0 && m.state.mi.num_patterns > 0 {
+        let mut seen = [false; 256];
+        let mut diff = 0u16;
+        let ord_cnt = (m.state.mi.num_patterns as usize).min(m.state.p_arrangement.len());
+        for &pat in &m.state.p_arrangement[..ord_cnt] {
+            let idx = pat as usize;
+            if !seen[idx] {
+                seen[idx] = true;
+                diff = diff.saturating_add(1);
+            }
+        }
+        m.state.mi.diff_patterns = diff;
     }
+    if m.state.mi.song_mem <= 0 {
+        const PLAY_MEM_BASE: usize = 8192 + 65536;
+        let sample_bytes = m.sample_mem.len().saturating_sub(PLAY_MEM_BASE);
+        let ch = (m.state.mi.num_tracks as usize).max(1);
+        let pattern_bytes: usize = m
+            .patterns
+            .iter()
+            .map(|rows| rows.len().saturating_mul(ch).saturating_mul(5).saturating_add(2))
+            .sum();
+        m.state.mi.song_mem = sample_bytes
+            .saturating_add(pattern_bytes)
+            .min(i32::MAX as usize) as i32;
+    }
+
+    Ok(m)
 }
 
 #[cfg(test)]

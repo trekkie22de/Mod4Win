@@ -17,7 +17,8 @@ pub const APP_TITLE: &str = env!("MOD4WIN_APP_TITLE");
 pub const APP_SETUP_TITLE: &str = concat!("MOD4WIN ", env!("MOD4WIN_DISPLAY_VER"), " Setup");
 pub const APP_INFO_TITLE: &str = concat!("MOD4WIN ", env!("MOD4WIN_DISPLAY_VER"), " Module Info");
 pub const APP_ABOUT_TITLE: &str = concat!("MOD4WIN ", env!("MOD4WIN_DISPLAY_VER"), " About");
-pub const APP_ABOUT_MODERN_TITLE: &str = concat!("[5] About MOD4WIN ", env!("MOD4WIN_DISPLAY_VER"));
+pub const APP_ABOUT_MODERN_TITLE: &str = concat!("About MOD4WIN ", env!("MOD4WIN_DISPLAY_VER"));
+pub const APP_ABOUT_MODERN_TITLE_DE: &str = concat!("Über MOD4WIN ", env!("MOD4WIN_DISPLAY_VER"));
 pub const APP_OPEN_TITLE: &str = concat!("MOD4WIN ", env!("MOD4WIN_DISPLAY_VER"), " Open Files");
 
 #[cfg(feature = "diff-suite")]

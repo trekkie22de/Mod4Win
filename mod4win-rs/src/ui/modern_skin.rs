@@ -8,8 +8,7 @@ use super::winit::event_loop::ActiveEventLoop;
 use super::winit::window::Window;
 
 use super::app::{
-    ConfirmAction, Mod4WinApp, PlaylistReorderDrag, PressedButton, SetupEditFocus, UiSharedState,
-    WindowKind,
+    Mod4WinApp, PlaylistReorderDrag, PressedButton, SetupEditFocus, UiSharedState, WindowKind,
 };
 #[cfg(any(
     all(not(target_os = "windows"), not(target_os = "linux")),
@@ -18,7 +17,7 @@ use super::app::{
 use super::app::FileSelectTarget;
 use super::cpu_sim::CpuProfile;
 use super::effects_win::{effect_id_from_cmd_op, effect_name_by_id};
-use super::ini_config::{Mod4WinIniConfig, DEV_HDD, DEV_SOUNDCARD};
+use super::ini_config::{Mod4WinIniConfig, DEV_HDD};
 use super::theme_modern::SkinMode;
 use super::widgets::{
     draw_modern_ui_text, draw_rect_outline, fill_rect, fill_rounded_rect_grad,
@@ -34,7 +33,7 @@ pub const MODERN_INFO_H: u32 = 406;
 pub const MODERN_PLAYLIST_W: u32 = 580;
 pub const MODERN_PLAYLIST_H: u32 = 225;
 pub const MODERN_SETUP_W: u32 = 530;
-pub const MODERN_SETUP_H: u32 = 505;
+pub const MODERN_SETUP_H: u32 = 518;
 pub const MODERN_ABOUT_W: u32 = 360;
 pub const MODERN_ABOUT_H: u32 = 185;
 pub const MODERN_SNAP_THRESHOLD: i32 = 8;
@@ -283,10 +282,17 @@ pub fn draw_modern_hw_btn(
     draw_modern_ui_text(frame, dw, dh, tx, ty, label, fg);
 }
 
-/// Exakte `FONT_5X7`-Glyphentabelle aus `mockup.html` (`renderMod4WinMatrix20`).
+/// Exakte `FONT_5X7`-Glyphentabelle aus `mockup.html` (`renderMod4WinMatrix20`) inkl. deutscher Umlaute.
 fn font_5x7_glyph(ch: char) -> [&'static str; 7] {
+    match ch {
+        'Ä' | 'ä' => return ["10001", "00000", "01110", "10001", "11111", "10001", "10001"],
+        'Ö' | 'ö' => return ["10001", "00000", "01110", "10001", "10001", "10001", "01110"],
+        'Ü' | 'ü' => return ["10001", "00000", "10001", "10001", "10001", "10001", "01110"],
+        'ß' => return ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+        _ => {}
+    }
     match ch.to_ascii_uppercase() {
-        'A' | 'Ä' => ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+        'A' => ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
         'B' => ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
         'C' => ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
         'D' => ["11100", "10010", "10001", "10001", "10001", "10010", "11100"],
@@ -300,13 +306,13 @@ fn font_5x7_glyph(ch: char) -> [&'static str; 7] {
         'L' => ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
         'M' => ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
         'N' => ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
-        'O' | 'Ö' => ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+        'O' => ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
         'P' => ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
         'Q' => ["01110", "10001", "10001", "10001", "10101", "10010", "01101"],
         'R' => ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
-        'S' | 'ß' => ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+        'S' => ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
         'T' => ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
-        'U' | 'Ü' => ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
+        'U' => ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
         'V' => ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
         'W' => ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
         'X' => ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
@@ -916,6 +922,11 @@ impl Mod4WinApp {
                 let _ = surf.pixels.render();
                 surf.window.request_redraw();
             }
+        }
+        if let Some(&active_id) = self.kind_to_id.get(&self.active_window_kind)
+            && let Some(surf) = self.windows.get(&active_id)
+        {
+            surf.window.focus_window();
         }
     }
 
@@ -1769,38 +1780,6 @@ impl Mod4WinApp {
         );
         draw_modern_seg_value(frame, dw, dh, 545, 113, "-88", &db_str, false);
         draw_modern_ui_text(frame, dw, dh, 551, 128, "dB", COL_LCD_BRIGHT);
-
-        // Bestätigungs-Overlay (nur F7 RemoveFromPlaylist; F5/F6/F8 & Rechtsklick-Kontextmenü im Modern Skin deaktiviert)
-        let is_de = self.locale.is_german();
-        if self.confirm_action == Some(ConfirmAction::RemoveFromPlaylist) {
-            let ox = 110i32;
-            let oy = 38i32;
-            let ow = 360u32;
-            let oh = 74u32;
-            fill_rounded_rect_grad(
-                frame,
-                dw,
-                dh,
-                ox,
-                oy,
-                ow,
-                oh,
-                3,
-                [0x1c, 0x25, 0x32, 255],
-                [0x12, 0x19, 0x22, 255],
-            );
-            stroke_rounded_rect(frame, dw, dh, ox, oy, ow, oh, 3, COL_CYAN_BRAND);
-            let msg = self.locale.tr_or(
-                "Main",
-                "confirm_remove_q",
-                "Remove current track from playlist? (F7)",
-            );
-            draw_modern_ui_text(frame, dw, dh, ox + 16, oy + 16, msg, COL_LCD_BRIGHT);
-            let yes_lbl = if is_de { "JA" } else { "YES" };
-            let no_lbl = if is_de { "NEIN" } else { "NO" };
-            draw_modern_hw_btn(frame, dw, dh, ox + 70, oy + 42, 90, 22, yes_lbl, true);
-            draw_modern_hw_btn(frame, dw, dh, ox + 200, oy + 42, 90, 22, no_lbl, false);
-        }
     }
 
     pub(crate) fn handle_modern_main_click(
@@ -1811,21 +1790,6 @@ impl Mod4WinApp {
         button: MouseButton,
         window: &Arc<Window>,
     ) {
-        if let Some(action) = self.confirm_action {
-            if action == ConfirmAction::RemoveFromPlaylist && (80..=102).contains(&vy) {
-                if (180..=270).contains(&vx) {
-                    self.confirm_action = None;
-                    self.execute_confirm_action(action);
-                    return;
-                } else if (310..=400).contains(&vx) {
-                    self.confirm_action = None;
-                    return;
-                }
-            }
-            self.confirm_action = None;
-            return;
-        }
-
         // Rechtsklick-Interaktionen im Modern Main Window (ohne Classic-Datei-Kontextmenü)
         if button == MouseButton::Right {
             // Rechtsklick auf PreAmp-Schacht setzt PreAmp auf +00 dB zurück
@@ -1919,7 +1883,7 @@ impl Mod4WinApp {
                     return;
                 }
             }
-            let _ = window.drag_window();
+            self.request_window_drag(window);
             return;
         }
 
@@ -2284,11 +2248,11 @@ impl Mod4WinApp {
                 }
                 return;
             }
-            if vx >= (MODERN_MINI_W as i32 - 26) {
+            if vx >= (MODERN_MINI_W as i32 - 26) || is_double_click {
                 self.switch_mini_mode(event_loop, false);
                 return;
             }
-            let _ = window.drag_window();
+            self.request_window_drag(window);
             return;
         }
         if is_double_click {
@@ -2322,9 +2286,9 @@ impl Mod4WinApp {
     ) {
         let is_de = self.locale.is_german();
         let win_title = if is_de {
-            "[10 + 12] Modul- & Instrument-Info"
+            "Modul- & Instrument-Info"
         } else {
-            "[10 + 12] Module & Instrument Info"
+            "Module & Instrument Info"
         };
         draw_modern_window_shell(frame, dw, dh, false, win_title, false, false);
 
@@ -2541,7 +2505,7 @@ impl Mod4WinApp {
                 self.close_window(WindowKind::InstrumentInfo);
                 return;
             }
-            let _ = window.drag_window();
+            self.request_window_drag(window);
             return;
         }
         if (68..=275).contains(&vy) && (10..=568).contains(&vx) {
@@ -2568,7 +2532,12 @@ impl Mod4WinApp {
         state: &UiSharedState,
     ) {
         let num_ch = state.num_channels.clamp(4, 32);
-        let title = format!("[11] Effects Analyzer (Channels 1-{})", num_ch);
+        let is_de = self.locale.is_german();
+        let title = if is_de {
+            format!("Effekt-Analysator (Kanäle 1-{})", num_ch)
+        } else {
+            format!("Effects Analyzer (Channels 1-{})", num_ch)
+        };
         draw_modern_window_shell(frame, dw, dh, false, &title, false, false);
 
         draw_modern_lcd_box(frame, dw, dh, 6, 30, dw.saturating_sub(12), dh.saturating_sub(36));
@@ -2700,7 +2669,7 @@ impl Mod4WinApp {
                 self.close_window(WindowKind::Effects);
                 return;
             }
-            let _ = window.drag_window();
+            self.request_window_drag(window);
             return;
         }
         let col_w = ((dw as i32 - 114).max(num_ch as i32 * 14) / (num_ch as i32)).max(14);
@@ -2869,7 +2838,20 @@ impl Mod4WinApp {
             draw_modern_ui_text(frame, dw, dh, 42, ry + 4, &short_disp, fg);
 
             let ch_str = if is_playing {
-                format!("{:02}CH", state.num_channels)
+                let short_fmt = match state.format_str.as_str() {
+                    "FT2" => "XM",
+                    "S3M" => "S3M",
+                    "IT" => "IT",
+                    "MTM" => "MTM",
+                    "F669" | "UNIS" => "669",
+                    "STM" => "STM",
+                    "FFar" => "FAR",
+                    "Oktalyz" => "OKT",
+                    "ULT" => "ULT",
+                    "DMF" => "DMF",
+                    _ => "MOD",
+                };
+                format!("{} {:02}C", short_fmt, state.num_channels)
             } else {
                 #[cfg(not(feature = "retro-win32"))]
                 {
@@ -3056,8 +3038,10 @@ impl Mod4WinApp {
         draw_modern_hw_btn(frame, dw, dh, 8, btn_y, 96, 24, add_lbl, false);
         draw_modern_hw_btn(frame, dw, dh, 108, btn_y, 62, 24, rem_lbl, false);
         draw_modern_hw_btn(frame, dw, dh, 174, btn_y, 54, 24, clr_lbl, false);
-        draw_modern_hw_btn(frame, dw, dh, 232, btn_y, 74, 24, "Load .MOL", false);
-        draw_modern_hw_btn(frame, dw, dh, 310, btn_y, 74, 24, "Save .MOL", false);
+        let load_mol_lbl = if is_de { ".MOL laden" } else { "Load .MOL" };
+        let save_mol_lbl = if is_de { ".MOL speich." } else { "Save .MOL" };
+        draw_modern_hw_btn(frame, dw, dh, 232, btn_y, 74, 24, load_mol_lbl, false);
+        draw_modern_hw_btn(frame, dw, dh, 310, btn_y, 74, 24, save_mol_lbl, false);
 
         let cur_idx = if state.playlist.is_empty() || state.playing_track_detached {
             0
@@ -3185,7 +3169,7 @@ impl Mod4WinApp {
                 self.close_window(WindowKind::OpenDialog);
                 return;
             }
-            let _ = window.drag_window();
+            self.request_window_drag(window);
             return;
         }
         let max_vis = self.modern_playlist_rows.clamp(5, 36);
@@ -3466,7 +3450,7 @@ impl Mod4WinApp {
     }
 
     // =========================================================================
-    // F. SETUP-FENSTER ([13] – 530 x 505 px)
+    // F. SETUP-FENSTER (530 x 518 px – vollständiger Funktionsumfang)
     // =========================================================================
     pub(crate) fn render_modern_setup_window(
         &self,
@@ -3477,25 +3461,30 @@ impl Mod4WinApp {
     ) {
         let is_it_mod = state.is_it_module();
         let is_de = self.setup_cfg.language == 1 || self.locale.is_german();
-        draw_modern_window_shell(frame, dw, dh, false, "[13] MOD4WIN Setup", false, false);
+        let setup_title = if is_de {
+            "MOD4WIN Einstellungen"
+        } else {
+            "MOD4WIN Setup"
+        };
+        draw_modern_window_shell(frame, dw, dh, false, setup_title, false, false);
 
-        // Oberes Hardware- & Mixing-Panel (x = 6, y = 30, w = 518, h = 178, radius = 3px)
+        // Oberes Hardware- & Mixing-Panel (x = 6, y = 28, w = 518, h = 180, radius = 3px)
         fill_rounded_rect_grad(
             frame,
             dw,
             dh,
             6,
-            30,
+            28,
             518,
-            178,
+            180,
             3,
             [0x16, 0x1e, 0x28, 255],
             [0x12, 0x19, 0x21, 255],
         );
-        stroke_rounded_rect(frame, dw, dh, 6, 30, 518, 178, 3, [0x39, 0x4b, 0x61, 255]);
+        stroke_rounded_rect(frame, dw, dh, 6, 28, 518, 180, 3, [0x39, 0x4b, 0x61, 255]);
 
-        // Grüner LCD-Statusstreifen (x = 14, y = 36, w = 502, h = 26)
-        draw_modern_lcd_box(frame, dw, dh, 14, 36, 502, 26);
+        // Grüner LCD-Statusstreifen (x = 14, y = 33, w = 502, h = 23)
+        draw_modern_lcd_box(frame, dw, dh, 14, 33, 502, 23);
         let dev_txt = if self.setup_cfg.device_id == DEV_HDD {
             if is_de {
                 "GERÄT: DIRECT TO DISK"
@@ -3507,7 +3496,7 @@ impl Mod4WinApp {
         } else {
             "DEVICE: WAVE MAPPER"
         };
-        draw_modern_ui_text(frame, dw, dh, 20, 46, dev_txt, COL_LCD_BRIGHT);
+        draw_modern_ui_text(frame, dw, dh, 20, 41, dev_txt, COL_LCD_BRIGHT);
 
         let sr_khz = ((self.setup_cfg.sample_rate + 500) / 1000).clamp(4, 99);
         let ch_short = if self.setup_cfg.channels < 2 {
@@ -3521,10 +3510,10 @@ impl Mod4WinApp {
             "FORMAT: {} kHz / {} Bit / {}",
             sr_khz, self.setup_cfg.bits_per_sample, ch_short
         );
-        draw_modern_ui_text(frame, dw, dh, 180, 46, &fmt_txt, COL_LCD_BRIGHT);
+        draw_modern_ui_text(frame, dw, dh, 180, 41, &fmt_txt, COL_LCD_BRIGHT);
 
         let num_buf = if self.setup_cfg.device_id == DEV_HDD {
-            self.setup_cfg.hdd_rec_buffers.clamp(2, 99)
+            self.setup_cfg.hdd_rec_buffers.clamp(1, 99)
         } else {
             self.setup_cfg.output_buffers.clamp(2, 99)
         };
@@ -3534,7 +3523,7 @@ impl Mod4WinApp {
             dw,
             dh,
             376,
-            46,
+            41,
             if is_de { "MIN. SPEICHER:" } else { "MIN. MEMORY:" },
             COL_LCD_BRIGHT,
         );
@@ -3543,14 +3532,14 @@ impl Mod4WinApp {
             dw,
             dh,
             454,
-            44,
+            39,
             "8888",
             &format!("{:04}", kb),
             false,
         );
-        draw_modern_ui_text(frame, dw, dh, 490, 46, "KB", COL_LCD_BRIGHT);
+        draw_modern_ui_text(frame, dw, dh, 490, 41, "KB", COL_LCD_BRIGHT);
 
-        // 2x3 Kachel-Grid (`hw-card`, radius = 3px, x = 14, y = 68, 3 Spalten a 164px, 2 Zeilen a 48px)
+        // 2x3 Kachel-Grid (`hw-card`, radius = 3px, x = 14, y = 59, 3 Spalten a 164px, 2 Zeilen a 45px)
         let cards = [
             (
                 if is_de {
@@ -3640,7 +3629,7 @@ impl Mod4WinApp {
             let col = (i % 3) as i32;
             let row = (i / 3) as i32;
             let cx = 14 + col * 169;
-            let cy = 68 + row * 52;
+            let cy = 59 + row * 48;
             fill_rounded_rect_grad(
                 frame,
                 dw,
@@ -3648,13 +3637,13 @@ impl Mod4WinApp {
                 cx,
                 cy,
                 164,
-                48,
+                45,
                 3,
                 [0x1c, 0x26, 0x33, 255],
                 [0x17, 0x20, 0x2b, 255],
             );
-            stroke_rounded_rect(frame, dw, dh, cx, cy, 164, 48, 3, [0x33, 0x43, 0x57, 255]);
-            draw_modern_ui_text(frame, dw, dh, cx + 6, cy + 6, lbl, COL_TEXT_MUTED);
+            stroke_rounded_rect(frame, dw, dh, cx, cy, 164, 45, 3, [0x33, 0x43, 0x57, 255]);
+            draw_modern_ui_text(frame, dw, dh, cx + 6, cy + 5, lbl, COL_TEXT_MUTED);
             if *has_step {
                 let (minus_on, plus_on) = match i {
                     1 => (
@@ -3671,21 +3660,36 @@ impl Mod4WinApp {
                     ),
                     _ => (false, false),
                 };
-                draw_modern_hw_btn(frame, dw, dh, cx + 6, cy + 21, 20, 21, "-", minus_on);
-                draw_modern_lcd_box(frame, dw, dh, cx + 29, cy + 21, 106, 21);
+                draw_modern_hw_btn(frame, dw, dh, cx + 6, cy + 19, 20, 21, "-", minus_on);
+                draw_modern_lcd_box(frame, dw, dh, cx + 29, cy + 19, 106, 21);
                 let vw = modern_ui_text_width(val);
                 let vx_txt = cx + 29 + ((106 - vw) / 2).max(4);
-                draw_modern_ui_text(frame, dw, dh, vx_txt, cy + 28, val, COL_LCD_BRIGHT);
-                draw_modern_hw_btn(frame, dw, dh, cx + 138, cy + 21, 20, 21, "+", plus_on);
+                draw_modern_ui_text(frame, dw, dh, vx_txt, cy + 26, val, COL_LCD_BRIGHT);
+                draw_modern_hw_btn(frame, dw, dh, cx + 138, cy + 19, 20, 21, "+", plus_on);
             } else {
-                draw_modern_lcd_box(frame, dw, dh, cx + 6, cy + 21, 152, 21);
+                draw_modern_lcd_box(frame, dw, dh, cx + 6, cy + 19, 152, 21);
                 let vw = modern_ui_text_width(val);
                 let vx_txt = cx + 6 + ((152 - vw) / 2).max(6);
-                draw_modern_ui_text(frame, dw, dh, vx_txt, cy + 28, val, COL_LCD_BRIGHT);
+                draw_modern_ui_text(frame, dw, dh, vx_txt, cy + 26, val, COL_LCD_BRIGHT);
             }
         }
 
-        // 3 Direkt-Toggles darunter (y = 176, h = 24): PAN | Clip | Load State
+        // 2x3 DSP- & Status-Toggles (y = 157 und y = 181, h = 21):
+        // Zeile 0: PAN | Clip | DeClick   —   Zeile 1: Amiga Filter | DeHiss | Load State
+        let dehiss_eff_on = self.setup_cfg.dehiss && !state.dehiss_auto_disabled;
+        let dehiss_lbl = if self.setup_cfg.dehiss && state.dehiss_auto_disabled {
+            if is_de {
+                "DeHiss: Auto-Aus"
+            } else {
+                "DeHiss: Auto-Off"
+            }
+        } else if self.setup_cfg.dehiss {
+            if is_de { "DeHiss: Ein" } else { "DeHiss: On" }
+        } else if is_de {
+            "DeHiss: Aus"
+        } else {
+            "DeHiss: Off"
+        };
         let toggles = [
             (
                 if self.setup_cfg.enable_panning {
@@ -3698,17 +3702,36 @@ impl Mod4WinApp {
                 self.setup_cfg.enable_panning,
             ),
             (
-                if self.setup_cfg.declick {
-                    if is_de { "CL+DC: Ein" } else { "CL+DC: On" }
-                } else if self.setup_cfg.clipping {
+                if self.setup_cfg.clipping {
                     if is_de { "Clip: Ein" } else { "Clip: On" }
                 } else if is_de {
                     "Clip: Aus"
                 } else {
                     "Clip: Off"
                 },
-                self.setup_cfg.clipping || self.setup_cfg.declick,
+                self.setup_cfg.clipping,
             ),
+            (
+                if self.setup_cfg.declick {
+                    if is_de { "DeClick: Ein" } else { "DeClick: On" }
+                } else if is_de {
+                    "DeClick: Aus"
+                } else {
+                    "DeClick: Off"
+                },
+                self.setup_cfg.declick,
+            ),
+            (
+                if self.setup_cfg.amiga_filter {
+                    if is_de { "Amiga: Ein" } else { "Amiga: On" }
+                } else if is_de {
+                    "Amiga: Aus"
+                } else {
+                    "Amiga: Off"
+                },
+                self.setup_cfg.amiga_filter,
+            ),
+            (dehiss_lbl, dehiss_eff_on),
             (
                 if self.setup_cfg.state_saver {
                     if is_de {
@@ -3724,9 +3747,12 @@ impl Mod4WinApp {
                 self.setup_cfg.state_saver,
             ),
         ];
-        for (col, (txt, on)) in toggles.iter().enumerate() {
-            let tx = 14 + (col as i32) * 169;
-            draw_modern_lcd_box(frame, dw, dh, tx, 176, 164, 24);
+        for (idx, (txt, on)) in toggles.iter().enumerate() {
+            let col = (idx % 3) as i32;
+            let row = (idx / 3) as i32;
+            let tx = 14 + col * 169;
+            let ty = 157 + row * 24;
+            draw_modern_lcd_box(frame, dw, dh, tx, ty, 164, 21);
             let fg = if *on {
                 COL_LCD_BRIGHT
             } else {
@@ -3734,10 +3760,10 @@ impl Mod4WinApp {
             };
             let tw = modern_ui_text_width(txt);
             let tx_lbl = tx + ((164 - tw) / 2).max(6);
-            draw_modern_ui_text(frame, dw, dh, tx_lbl, 185, txt, fg);
+            draw_modern_ui_text(frame, dw, dh, tx_lbl, ty + 7, txt, fg);
         }
 
-        // 7 Konfigurations-Zeilen (`setup-line`, radius = 3px, y = 208..374) inkl. expliziter .IT-Mixer-Charakteristik
+        // 9 Konfigurations-Zeilen (`setup-line`, radius = 3px, y = 212..382, Pitch = 19px)
         let on_txt = if is_de { "Ein" } else { "On" };
         let off_txt = if is_de { "Aus" } else { "Off" };
         let peak_txt = match (
@@ -3746,7 +3772,17 @@ impl Mod4WinApp {
         ) {
             (false, true) => if is_de { "PeakS: Ein" } else { "PeakS: On" },
             (true, true) => "Pause+PeakS",
-            _ => off_txt,
+            (true, false) => if is_de { "Nur Pause" } else { "Pause Only" },
+            (false, false) => off_txt,
+        };
+        let move_txt = if self.setup_cfg.full_window_move {
+            if is_de { "Mit Inhalt" } else { "With Content" }
+        } else if self.setup_cfg.move_on_click {
+            if is_de { "Überall" } else { "Anywhere" }
+        } else if is_de {
+            "Nur Titelleiste"
+        } else {
+            "Title bar only"
         };
         let it_mixer_txt = if !is_it_mod {
             if is_de {
@@ -3850,14 +3886,8 @@ impl Mod4WinApp {
                 } else {
                     "Move windows by mouse click"
                 },
-                if self.setup_cfg.move_on_click {
-                    if is_de { "Überall" } else { "Anywhere" }
-                } else if is_de {
-                    "Nur Titelleiste"
-                } else {
-                    "Title bar only"
-                },
-                true,
+                move_txt,
+                self.setup_cfg.move_on_click || self.setup_cfg.full_window_move,
             ),
             (
                 if is_de {
@@ -3871,7 +3901,7 @@ impl Mod4WinApp {
         ];
 
         for (i, (lbl, val, on)) in rows.iter().enumerate() {
-            let ry = 204 + (i as i32) * 20;
+            let ry = 212 + (i as i32) * 19;
             fill_rounded_rect_grad(
                 frame,
                 dw,
@@ -3879,14 +3909,14 @@ impl Mod4WinApp {
                 6,
                 ry,
                 518,
-                18,
+                17,
                 3,
                 [0x1a, 0x23, 0x2e, 255],
                 [0x16, 0x1e, 0x28, 255],
             );
-            stroke_rounded_rect(frame, dw, dh, 6, ry, 518, 18, 3, [0x2d, 0x3c, 0x4f, 255]);
+            stroke_rounded_rect(frame, dw, dh, 6, ry, 518, 17, 3, [0x2d, 0x3c, 0x4f, 255]);
             draw_modern_ui_text(frame, dw, dh, 14, ry + 5, lbl, COL_TEXT_UI);
-            draw_modern_lcd_box(frame, dw, dh, 366, ry + 1, 150, 16);
+            draw_modern_lcd_box(frame, dw, dh, 366, ry + 1, 150, 15);
             let fg = if *on {
                 COL_LCD_BRIGHT
             } else {
@@ -3894,10 +3924,10 @@ impl Mod4WinApp {
             };
             let vw = modern_ui_text_width(val);
             let vx_val = 366 + ((150 - vw) / 2).max(6);
-            draw_modern_ui_text(frame, dw, dh, vx_val, ry + 5, val, fg);
+            draw_modern_ui_text(frame, dw, dh, vx_val, ry + 4, val, fg);
         }
 
-        // DTD Recording Path Box (x = 6, y = 386, w = 518, h = 58, radius = 3px)
+        // DTD Recording Path Box (x = 6, y = 386, w = 518, h = 44, radius = 3px)
         fill_rounded_rect_grad(
             frame,
             dw,
@@ -3905,18 +3935,18 @@ impl Mod4WinApp {
             6,
             386,
             518,
-            58,
+            44,
             3,
             [0x16, 0x1e, 0x28, 255],
             [0x12, 0x19, 0x22, 255],
         );
-        stroke_rounded_rect(frame, dw, dh, 6, 386, 518, 58, 3, [0x2d, 0x3c, 0x4f, 255]);
+        stroke_rounded_rect(frame, dw, dh, 6, 386, 518, 44, 3, [0x2d, 0x3c, 0x4f, 255]);
         draw_modern_ui_text(
             frame,
             dw,
             dh,
             14,
-            394,
+            391,
             if is_de {
                 "DTD-Aufnahmepfad (Direct-to-Disk WAV-Ausgabe):"
             } else {
@@ -3924,36 +3954,171 @@ impl Mod4WinApp {
             },
             COL_TEXT_MUTED,
         );
-        draw_modern_lcd_box(frame, dw, dh, 14, 410, 412, 26);
-        let hd_disp: String = self.setup_cfg.hd_path.chars().take(65).collect();
-        draw_modern_ui_text(frame, dw, dh, 20, 419, &hd_disp, COL_LCD_BRIGHT);
+        let rec_focused = self.setup_edit_focus == SetupEditFocus::RecPath;
+        draw_modern_lcd_box(frame, dw, dh, 14, 403, 412, 22);
+        if rec_focused {
+            stroke_rounded_rect(frame, dw, dh, 14, 403, 412, 22, 3, COL_CYAN_BRAND);
+        }
+        let hd_disp: String = if rec_focused {
+            let s = format!("{}_", self.setup_cfg.hd_path);
+            let chs: Vec<char> = s.chars().collect();
+            if chs.len() > 64 {
+                chs[chs.len() - 64..].iter().collect()
+            } else {
+                s
+            }
+        } else {
+            self.setup_cfg.hd_path.chars().take(65).collect()
+        };
+        draw_modern_ui_text(
+            frame,
+            dw,
+            dh,
+            20,
+            410,
+            &hd_disp,
+            if rec_focused { COL_LCD_AMBER } else { COL_LCD_BRIGHT },
+        );
         draw_modern_hw_btn(
             frame,
             dw,
             dh,
             432,
-            410,
+            403,
             84,
-            26,
+            22,
             if is_de { "Ordner…" } else { "Browse…" },
             false,
         );
 
-        // Fußzeile (y = 452, h = 30): Hotkeys | Lang | Skin ... SAVE | QUIT | OK
-        draw_modern_hw_btn(frame, dw, dh, 6, 452, 74, 30, "Hotkeys", false);
-        let lang_lbl = if is_de {
-            "Lang: DEUTSCH"
+        // External Mixer Path Box (x = 6, y = 434, w = 518, h = 44, radius = 3px)
+        fill_rounded_rect_grad(
+            frame,
+            dw,
+            dh,
+            6,
+            434,
+            518,
+            44,
+            3,
+            [0x16, 0x1e, 0x28, 255],
+            [0x12, 0x19, 0x22, 255],
+        );
+        stroke_rounded_rect(frame, dw, dh, 6, 434, 518, 44, 3, [0x2d, 0x3c, 0x4f, 255]);
+        draw_modern_ui_text(
+            frame,
+            dw,
+            dh,
+            14,
+            439,
+            if is_de {
+                "Externer Mixer-Pfad / Befehl (Taste M):"
+            } else {
+                "External Mixer Path / Command (Key M):"
+            },
+            COL_TEXT_MUTED,
+        );
+        let mix_focused = self.setup_edit_focus == SetupEditFocus::MixPath;
+        draw_modern_lcd_box(frame, dw, dh, 14, 451, 344, 22);
+        if mix_focused {
+            stroke_rounded_rect(frame, dw, dh, 14, 451, 344, 22, 3, COL_CYAN_BRAND);
+        }
+        let mix_disp: String = if mix_focused {
+            let s = format!("{}_", self.setup_cfg.mixer_path);
+            let chs: Vec<char> = s.chars().collect();
+            if chs.len() > 53 {
+                chs[chs.len() - 53..].iter().collect()
+            } else {
+                s
+            }
         } else {
-            "Lang: ENGLISH"
+            self.setup_cfg.mixer_path.chars().take(54).collect()
         };
-        draw_modern_hw_btn(frame, dw, dh, 84, 452, 112, 30, lang_lbl, false);
+        draw_modern_ui_text(
+            frame,
+            dw,
+            dh,
+            20,
+            458,
+            &mix_disp,
+            if mix_focused { COL_LCD_AMBER } else { COL_LCD_BRIGHT },
+        );
+        draw_modern_hw_btn(
+            frame,
+            dw,
+            dh,
+            364,
+            451,
+            74,
+            22,
+            if is_de { "Datei…" } else { "Browse…" },
+            false,
+        );
+        draw_modern_hw_btn(
+            frame,
+            dw,
+            dh,
+            442,
+            451,
+            74,
+            22,
+            "Mixer",
+            false,
+        );
+
+        // Fußzeile (y = 484, h = 28): Hotkeys | Archives | Help | Sprache | Skin | Save | Cancel | OK
+        draw_modern_hw_btn(frame, dw, dh, 6, 484, 58, 28, "Hotkeys", false);
+        draw_modern_hw_btn(
+            frame,
+            dw,
+            dh,
+            68,
+            484,
+            62,
+            28,
+            if is_de { "Archiv" } else { "Archives" },
+            false,
+        );
+        draw_modern_hw_btn(
+            frame,
+            dw,
+            dh,
+            134,
+            484,
+            48,
+            28,
+            if is_de { "Hilfe" } else { "Help" },
+            false,
+        );
+        let lang_lbl = if is_de { "Deutsch" } else { "English" };
+        draw_modern_hw_btn(frame, dw, dh, 186, 484, 66, 28, lang_lbl, false);
         let skin_mode = SkinMode::from_u8(self.setup_cfg.skin_mode);
         let skin_lbl = format!("Skin: {}", skin_mode.short_setup_label());
-        draw_modern_hw_btn(frame, dw, dh, 200, 452, 98, 30, &skin_lbl, true);
+        draw_modern_hw_btn(frame, dw, dh, 256, 484, 92, 28, &skin_lbl, true);
 
-        draw_modern_hw_btn(frame, dw, dh, 336, 452, 60, 30, "SAVE", false);
-        draw_modern_hw_btn(frame, dw, dh, 400, 452, 60, 30, "QUIT", false);
-        draw_modern_hw_btn(frame, dw, dh, 464, 452, 60, 30, "OK", true);
+        draw_modern_hw_btn(
+            frame,
+            dw,
+            dh,
+            358,
+            484,
+            54,
+            28,
+            if is_de { "Speich." } else { "Save" },
+            false,
+        );
+        draw_modern_hw_btn(
+            frame,
+            dw,
+            dh,
+            416,
+            484,
+            52,
+            28,
+            if is_de { "Abbr." } else { "Cancel" },
+            false,
+        );
+        draw_modern_hw_btn(frame, dw, dh, 472, 484, 52, 28, "OK", true);
     }
 
     pub(crate) fn handle_modern_setup_click(
@@ -3970,36 +4135,22 @@ impl Mod4WinApp {
                     self.cancel_setup_dialog();
                     return;
                 }
-                let _ = window.drag_window();
+                self.request_window_drag(window);
             }
             return;
         }
 
-        // Rechtsklick ist im Setup-Dialog für die Direkt-Toggles (Clip/CL+DC rückwärts) und die Konfigurations-Zeilen relevant
+        // Fokus von Edit-Feldern lösen, wenn außerhalb der Eingabezeilen geklickt wird
+        if !((401..=427).contains(&vy) && (14..=426).contains(&vx))
+            && !((449..=475).contains(&vy) && (14..=358).contains(&vx))
+        {
+            self.setup_edit_focus = SetupEditFocus::None;
+        }
+
+        // Rechtsklick ist im Setup-Dialog für die Konfigurations-Zeilen (rückwärts blättern) relevant
         if button == MouseButton::Right {
-            if (176..=200).contains(&vy) && (14..=516).contains(&vx) {
-                let col = ((vx - 14) / 169).clamp(0, 2);
-                if col == 1 {
-                    match (self.setup_cfg.clipping, self.setup_cfg.declick) {
-                        (false, _) => {
-                            self.setup_cfg.clipping = true;
-                            self.setup_cfg.declick = true;
-                        }
-                        (true, true) => {
-                            self.setup_cfg.clipping = true;
-                            self.setup_cfg.declick = false;
-                        }
-                        (true, false) => {
-                            self.setup_cfg.clipping = false;
-                            self.setup_cfg.declick = false;
-                        }
-                    }
-                    self.sync_live_setup_to_state();
-                }
-                return;
-            }
-            if (204..=383).contains(&vy) && (6..=524).contains(&vx) {
-                let row = ((vy - 204) / 20).clamp(0, 8);
+            if (212..=383).contains(&vy) && (6..=524).contains(&vx) {
+                let row = ((vy - 212) / 19).clamp(0, 8);
                 match row {
                     0 => self.setup_cfg.clean_mode = !self.setup_cfg.clean_mode,
                     1 => {
@@ -4021,7 +4172,22 @@ impl Mod4WinApp {
                     4 => self.setup_cfg.override_rate_change = !self.setup_cfg.override_rate_change,
                     5 => self.setup_cfg.auto_preamp_peaksearch = !self.setup_cfg.auto_preamp_peaksearch,
                     6 => self.setup_cfg.play_on_load = !self.setup_cfg.play_on_load,
-                    7 => self.setup_cfg.move_on_click = !self.setup_cfg.move_on_click,
+                    7 => {
+                        match (self.setup_cfg.move_on_click, self.setup_cfg.full_window_move) {
+                            (false, false) => {
+                                self.setup_cfg.move_on_click = true;
+                                self.setup_cfg.full_window_move = true;
+                            }
+                            (_, true) => {
+                                self.setup_cfg.move_on_click = true;
+                                self.setup_cfg.full_window_move = false;
+                            }
+                            _ => {
+                                self.setup_cfg.move_on_click = false;
+                                self.setup_cfg.full_window_move = false;
+                            }
+                        }
+                    }
                     _ => self.setup_cfg.ask_hd = !self.setup_cfg.ask_hd,
                 }
                 self.sync_live_setup_to_state();
@@ -4029,18 +4195,21 @@ impl Mod4WinApp {
             return;
         }
 
-        // 2x3 Hardware-Kacheln (y = 68..172)
-        if (68..=172).contains(&vy) && (14..=516).contains(&vx) {
+        // Klick auf Ausgabegerät im oberen LCD-Streifen (y = 33..55, x = 14..175)
+        if (33..=55).contains(&vy) && (14..=175).contains(&vx) {
+            self.toggle_setup_device();
+            self.sync_live_setup_to_state();
+            return;
+        }
+
+        // 2x3 Hardware-Kacheln (y = 59..152)
+        if (59..=152).contains(&vy) && (14..=516).contains(&vx) {
             let col = ((vx - 14) / 169).clamp(0, 2);
-            let row = if vy < 120 { 0 } else { 1 };
+            let row = if vy < 106 { 0 } else { 1 };
             let cx = 14 + col * 169;
             match (row, col) {
                 (0, 0) => {
-                    self.setup_cfg.device_id = if self.setup_cfg.device_id == DEV_HDD {
-                        DEV_SOUNDCARD
-                    } else {
-                        DEV_HDD
-                    };
+                    self.toggle_setup_device();
                     self.sync_live_setup_to_state();
                 }
                 (0, 1) => {
@@ -4120,29 +4289,21 @@ impl Mod4WinApp {
             return;
         }
 
-        // 3 Direkt-Toggles (y = 176..200)
-        if (176..=200).contains(&vy) && (14..=516).contains(&vx) {
+        // 2x3 DSP- & Status-Toggles (y = 156..203)
+        if (156..=203).contains(&vy) && (14..=516).contains(&vx) {
             let col = ((vx - 14) / 169).clamp(0, 2);
-            match col {
-                0 => self.setup_cfg.enable_panning = !self.setup_cfg.enable_panning,
-                1 => {
-                    match (self.setup_cfg.clipping, self.setup_cfg.declick) {
-                        (false, _) => {
-                            self.setup_cfg.clipping = true;
-                            self.setup_cfg.declick = false;
-                        }
-                        (true, false) => {
-                            self.setup_cfg.clipping = true;
-                            self.setup_cfg.declick = true;
-                        }
-                        (true, true) => {
-                            self.setup_cfg.clipping = false;
-                            self.setup_cfg.declick = false;
-                        }
-                    }
+            let row = if vy < 180 { 0 } else { 1 };
+            match (row, col) {
+                (0, 0) => self.setup_cfg.enable_panning = !self.setup_cfg.enable_panning,
+                (0, 1) => self.setup_cfg.clipping = !self.setup_cfg.clipping,
+                (0, 2) => self.setup_cfg.declick = !self.setup_cfg.declick,
+                (1, 0) => self.setup_cfg.amiga_filter = !self.setup_cfg.amiga_filter,
+                (1, 1) => {
                     if let Ok(mut st) = self.shared_state.lock() {
-                        st.sound_settings.set_declick(self.setup_cfg.declick);
-                        st.ini_config.declick = self.setup_cfg.declick;
+                        st.toggle_dehiss();
+                        self.setup_cfg.dehiss = st.ini_config.dehiss;
+                    } else {
+                        self.setup_cfg.dehiss = !self.setup_cfg.dehiss;
                     }
                 }
                 _ => self.setup_cfg.state_saver = !self.setup_cfg.state_saver,
@@ -4151,20 +4312,19 @@ impl Mod4WinApp {
             return;
         }
 
-        // 9 Konfigurations-Zeilen (y = 204..383)
-        if (204..=383).contains(&vy) && (6..=524).contains(&vx) {
-            let row = ((vy - 204) / 20).clamp(0, 8);
+        // 9 Konfigurations-Zeilen (y = 212..383)
+        if (212..=383).contains(&vy) && (6..=524).contains(&vx) {
+            let row = ((vy - 212) / 19).clamp(0, 8);
             match row {
                 0 => self.setup_cfg.clean_mode = !self.setup_cfg.clean_mode,
                 1 => {
-                    // Explizite Auswahl für .IT Mixer-Charakteristik (nur aktiv, wenn ein .IT-Modul geladen ist)
                     let is_it_mod = self.shared_state.lock().unwrap().is_it_module();
                     if is_it_mod {
                         self.setup_cfg.over_sampling = match self.setup_cfg.over_sampling {
-                            0..=3 => 6, // Native IT (Cubic Spline)
-                            6 => 5,     // Native IT (Linear)
-                            5 => 4,     // Native IT (Non-Interpolated)
-                            _ => 3,     // MOD4WIN IDO 3 (Kubisch FPU)
+                            0..=3 => 6,
+                            6 => 5,
+                            5 => 4,
+                            _ => 3,
                         };
                     }
                 }
@@ -4183,24 +4343,41 @@ impl Mod4WinApp {
                         self.setup_cfg.auto_preamp_peaksearch = true;
                     }
                     (true, true) => {
+                        self.setup_cfg.pause_while_setup = true;
+                        self.setup_cfg.auto_preamp_peaksearch = false;
+                    }
+                    (true, false) => {
                         self.setup_cfg.pause_while_setup = false;
                         self.setup_cfg.auto_preamp_peaksearch = false;
                     }
-                    _ => {
+                    (false, false) => {
                         self.setup_cfg.pause_while_setup = false;
                         self.setup_cfg.auto_preamp_peaksearch = true;
                     }
                 },
                 6 => self.setup_cfg.play_on_load = !self.setup_cfg.play_on_load,
-                7 => self.setup_cfg.move_on_click = !self.setup_cfg.move_on_click,
+                7 => match (self.setup_cfg.move_on_click, self.setup_cfg.full_window_move) {
+                    (true, false) => {
+                        self.setup_cfg.move_on_click = true;
+                        self.setup_cfg.full_window_move = true;
+                    }
+                    (_, true) => {
+                        self.setup_cfg.move_on_click = false;
+                        self.setup_cfg.full_window_move = false;
+                    }
+                    (false, false) => {
+                        self.setup_cfg.move_on_click = true;
+                        self.setup_cfg.full_window_move = false;
+                    }
+                },
                 _ => self.setup_cfg.ask_hd = !self.setup_cfg.ask_hd,
             }
             self.sync_live_setup_to_state();
             return;
         }
 
-        // DTD Recording Path (y = 410..436)
-        if (410..=436).contains(&vy) {
+        // DTD Recording Path (y = 401..427)
+        if (401..=427).contains(&vy) {
             if (14..=426).contains(&vx) {
                 self.setup_edit_focus = SetupEditFocus::RecPath;
                 return;
@@ -4234,34 +4411,66 @@ impl Mod4WinApp {
             }
         }
 
-        // Fußzeile (y = 452..482)
-        if (452..=482).contains(&vy) {
-            if (6..=80).contains(&vx) {
+        // External Mixer Path / Launch (y = 449..475)
+        if (449..=475).contains(&vy) {
+            if (14..=358).contains(&vx) {
+                self.setup_edit_focus = SetupEditFocus::MixPath;
+                return;
+            } else if (364..=438).contains(&vx) {
+                if let Some(chosen_exe) = native_open_mixer_dialog(&self.setup_cfg.mixer_path) {
+                    self.setup_cfg.mixer_path = chosen_exe.to_string_lossy().into_owned();
+                    self.sync_live_setup_to_state();
+                    return;
+                }
+                #[cfg(any(
+                    all(not(target_os = "windows"), not(target_os = "linux")),
+                    feature = "retro-win32"
+                ))]
+                {
+                    self.fsel_dlg = super::setup_dlg::FileSelectState::new(
+                        FileSelectTarget::SetupMixerExe,
+                        &self.setup_cfg.mixer_path,
+                    );
+                    self.open_window(event_loop, WindowKind::FileSelectDialog);
+                }
+                return;
+            } else if (442..=516).contains(&vx) {
+                self.sync_live_setup_to_state();
+                self.spawn_external_mixer();
+                return;
+            }
+        }
+
+        // Fußzeile (y = 482..514): Hotkeys | Archives | Help | Sprache | Skin | Save | Cancel | OK
+        if (482..=514).contains(&vy) {
+            if (6..=64).contains(&vx) {
                 self.open_window(event_loop, WindowKind::HotkeyEditor);
                 return;
-            } else if (84..=196).contains(&vx) {
+            } else if (68..=130).contains(&vx) {
+                self.open_window(event_loop, WindowKind::ArchiveSetup);
+                return;
+            } else if (134..=182).contains(&vx) {
+                self.open_help_topic(event_loop, "SetupDlg");
+                return;
+            } else if (186..=252).contains(&vx) {
                 self.setup_cfg.language = if self.setup_cfg.language == 1 { 0 } else { 1 };
                 self.setup_backup_cfg.language = self.setup_cfg.language;
                 self.sync_live_setup_to_state();
                 return;
-            } else if (200..=298).contains(&vx) {
+            } else if (256..=348).contains(&vx) {
                 let next_skin = SkinMode::from_u8(self.setup_cfg.skin_mode).next();
                 self.setup_cfg.skin_mode = next_skin.to_u8();
                 self.setup_backup_cfg.skin_mode = self.setup_cfg.skin_mode;
                 self.sync_live_setup_to_state();
                 return;
-            } else if (336..=396).contains(&vx) {
+            } else if (358..=412).contains(&vx) {
                 self.commit_setup_dialog(true);
-                self.close_window(WindowKind::SetupDialog);
                 return;
-            } else if (400..=460).contains(&vx) {
-                self.setup_cfg = self.setup_backup_cfg.clone();
-                self.sync_live_setup_to_state();
-                self.close_window(WindowKind::SetupDialog);
+            } else if (416..=468).contains(&vx) {
+                self.cancel_setup_dialog();
                 return;
-            } else if (464..=524).contains(&vx) {
+            } else if (472..=524).contains(&vx) {
                 self.commit_setup_dialog(false);
-                self.close_window(WindowKind::SetupDialog);
                 return;
             }
         }
@@ -4279,12 +4488,17 @@ impl Mod4WinApp {
         dh: u32,
         _state: &UiSharedState,
     ) {
+        let about_title = if self.locale.is_german() {
+            crate::APP_ABOUT_MODERN_TITLE_DE
+        } else {
+            crate::APP_ABOUT_MODERN_TITLE
+        };
         draw_modern_window_shell(
             frame,
             dw,
             dh,
             false,
-            crate::APP_ABOUT_MODERN_TITLE,
+            about_title,
             false,
             false,
         );
@@ -4889,6 +5103,87 @@ fn native_browse_folder_dialog(_initial_dir: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(all(target_os = "windows", not(feature = "retro-win32")))]
+fn native_open_mixer_dialog(initial_path: &str) -> Option<PathBuf> {
+    const OFN_HIDEREADONLY: u32 = 0x0000_0004;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    let filter_str = "Executables (*.exe;*.com;*.bat;*.cmd)\0*.exe;*.com;*.bat;*.cmd\0All Files (*.*)\0*.*\0\0";
+    let filter_w: Vec<u16> = filter_str.encode_utf16().collect();
+    let parent_dir = std::path::Path::new(initial_path.trim())
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or("");
+    let init_dir_w = to_wide_null(parent_dir);
+    let title_w = to_wide_null("Select External Mixer Program");
+    let mut file_buf = vec![0u16; 1024];
+
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: 0,
+        h_instance: 0,
+        lpstr_filter: filter_w.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: if parent_dir.is_empty() {
+            std::ptr::null()
+        } else {
+            init_dir_w.as_ptr()
+        },
+        lpstr_title: title_w.as_ptr(),
+        flags: OFN_EXPLORER
+            | OFN_PATHMUSTEXIST
+            | OFN_FILEMUSTEXIST
+            | OFN_HIDEREADONLY
+            | OFN_NOCHANGEDIR,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: std::ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: 0,
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok != 0 {
+        let len = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        if len > 0 {
+            return Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..len])));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn native_open_mixer_dialog(initial_path: &str) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new().set_title("External Mixer Program auswählen:");
+    if !initial_path.trim().is_empty() {
+        let p = std::path::Path::new(initial_path.trim());
+        if let Some(parent) = p.parent()
+            && parent.is_dir()
+        {
+            dlg = dlg.set_directory(parent);
+        }
+    }
+    dlg.pick_file()
+}
+
+#[cfg(any(all(not(target_os = "windows"), not(target_os = "linux")), feature = "retro-win32"))]
+fn native_open_mixer_dialog(_initial_path: &str) -> Option<PathBuf> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4978,5 +5273,31 @@ mod tests {
             super::super::widgets::format_bmp_marquee_field(long_info_title, 31, 3100),
             "APTAIN FUTURE - MAIN THEME (REM"
         );
+    }
+
+    #[test]
+    fn test_umlaut_glyphs_and_xm_metadata_extraction() {
+        use super::super::font::modern_ui_glyph_6x10;
+        assert_ne!(modern_ui_glyph_6x10('Ä'), modern_ui_glyph_6x10('A'));
+        assert_ne!(modern_ui_glyph_6x10('Ö'), modern_ui_glyph_6x10('O'));
+        assert_ne!(modern_ui_glyph_6x10('Ü'), modern_ui_glyph_6x10('U'));
+        assert_ne!(font_5x7_glyph('Ä'), font_5x7_glyph('A'));
+        assert_ne!(font_5x7_glyph('Ö'), font_5x7_glyph('O'));
+        assert_ne!(font_5x7_glyph('Ü'), font_5x7_glyph('U'));
+        assert_ne!(font_5x7_glyph('ß'), font_5x7_glyph('?'));
+
+        let xm_path = std::path::Path::new("../legacy_src/IFACE32/NO-SN.XM");
+        if let Ok(xm_bytes) = std::fs::read(xm_path) {
+            let loaded = crate::engine::formats::load_module_with_ext(&xm_bytes, Some("xm"))
+                .expect("NO-SN.XM muss laden");
+            let dp = loaded.state.mi.diff_patterns;
+            let sm = loaded.state.mi.song_mem;
+            assert_eq!(dp, 23);
+            assert!(sm > 100_000);
+            let (_names, infos) =
+                super::super::live_audio::extract_ui_instruments_from_module(&loaded);
+            assert_eq!(infos[1].length, 79852);
+            assert_eq!(infos[1].c4_freq, 9945);
+        }
     }
 }

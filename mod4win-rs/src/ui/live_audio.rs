@@ -870,13 +870,30 @@ pub fn extract_ui_instruments(
             } else {
                 (0, 0)
             };
+            let signed_ft = match mi.file_type {
+                ModType::ProTr
+                | ModType::StarTr
+                | ModType::Ftrk
+                | ModType::NoiseTr
+                | ModType::WOW
+                | ModType::MTM
+                | ModType::FT2 => {
+                    let nib = inst.fine_tune & 0x0F;
+                    if nib >= 8 {
+                        (nib as i8) - 16
+                    } else {
+                        nib as i8
+                    }
+                }
+                _ => inst.fine_tune as i8,
+            };
             inst_infos.push(InstrumentInfo {
                 index: idx + 1,
                 name: name_str,
                 length,
                 loop_start,
                 loop_length,
-                fine_tune: inst.fine_tune as i8,
+                fine_tune: signed_ft,
                 volume: inst.volume,
                 is_16bit: (inst.bits & 0x10) != 0,
                 c4_freq: inst.tuning as i32,
@@ -884,6 +901,63 @@ pub fn extract_ui_instruments(
         }
     }
     (inst_names, inst_infos)
+}
+
+/// Extrahiert die Instrumentenliste inklusive exakter FastTracker-II-Sampleparameter (`relnote`, `finetune`, `C2-Tuning`) für `.XM`-Module.
+pub fn extract_ui_instruments_from_module(
+    m: &crate::engine::formats::LoadedModule,
+) -> (Vec<String>, Vec<InstrumentInfo>) {
+    let (names, mut infos) = extract_ui_instruments(&m.state.mi);
+    if m.state.mi.file_type == ModType::FT2 {
+        for (idx, info) in infos.iter_mut().enumerate() {
+            let inst_1based = idx + 1;
+            if let Some(ft2_ins) = m.ft2_instruments.get(inst_1based)
+                && ft2_ins.num_samples > 0
+            {
+                let s_start = ft2_ins.sample_st as usize;
+                let s_end = s_start.saturating_add(ft2_ins.num_samples as usize);
+                // Wähle das längste Sample des Instruments als repräsentativen Anzeige-Slot
+                let mut best_smp: Option<&crate::engine::types::Ft2RuntimeSample> = None;
+                for s_idx in s_start..s_end {
+                    if let Some(smp) = m.ft2_samples.get(s_idx)
+                        && best_smp.is_none_or(|b| smp.hdr.samplelen > b.hdr.samplelen)
+                    {
+                        best_smp = Some(smp);
+                    }
+                }
+                if let Some(smp) = best_smp
+                    && smp.hdr.samplelen > 0
+                {
+                    let hdr = &smp.hdr;
+                    info.length = hdr.samplelen.max(0);
+                    if (hdr.sampletype & 0x03) != 0 && hdr.loopend > hdr.loopstart {
+                        info.loop_start = hdr.loopstart.max(0);
+                        info.loop_length = (hdr.loopend - hdr.loopstart).max(0);
+                    } else {
+                        info.loop_start = 0;
+                        info.loop_length = 0;
+                    }
+                    info.volume = hdr.volume;
+                    info.is_16bit = (hdr.sampletype & 0x10) != 0;
+                    info.fine_tune = if m.state.use_linear_tune {
+                        hdr.finetune >> 4
+                    } else if (hdr.finetune & 0x0F) >= 8 {
+                        (hdr.finetune & 0x0F) - 16
+                    } else {
+                        hdr.finetune & 0x0F
+                    };
+                    let semi_units = (hdr.relnote as f64) * 128.0
+                        + if m.state.use_linear_tune {
+                            hdr.finetune as f64
+                        } else {
+                            (info.fine_tune as f64) * 16.0
+                        };
+                    info.c4_freq = (8363.0 * (semi_units / 1536.0).exp2()).round().max(1.0) as i32;
+                }
+            }
+        }
+    }
+    (names, infos)
 }
 
 /// Lädt und analysiert ein Modul vollständig isoliert vom Audio-Callback-Thread (inklusive
@@ -909,7 +983,7 @@ pub fn load_and_prepare_module_isolated(
 
     let mod_name_len = new_mod.state.mi.mod_name_len as usize;
     let mod_name = decode_tracker_text(&new_mod.state.mi.mod_name[..mod_name_len.min(40)]);
-    let (inst_names, inst_infos) = extract_ui_instruments(&new_mod.state.mi);
+    let (inst_names, inst_infos) = extract_ui_instruments_from_module(&new_mod);
 
     if new_mod.state.mi.file_type != ModType::IT && base_settings.oversamp >= 4 {
         base_settings.oversamp = match base_settings.oversamp {

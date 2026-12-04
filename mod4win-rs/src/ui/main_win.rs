@@ -703,7 +703,7 @@ impl Mod4WinApp {
         mx: i32,
         my: i32,
     ) {
-        let mw = 212u32;
+        let mw = 224u32;
         let mh = 68u32;
         let col_gray = [192, 192, 192, 255];
         let col_black = [0, 0, 0, 255];
@@ -1328,7 +1328,7 @@ impl Mod4WinApp {
             return;
         }
         if (3..=20).contains(&vy) {
-            let _ = window.drag_window();
+            self.request_window_drag(window);
             return;
         }
         if (97..=116).contains(&vy) {
@@ -1554,7 +1554,7 @@ impl Mod4WinApp {
                 self.switch_mini_mode(event_loop, true);
                 return;
             } else {
-                let _ = window.drag_window();
+                self.request_window_drag(window);
                 return;
             }
         }
@@ -1957,7 +1957,7 @@ impl Mod4WinApp {
                 event_loop.exit();
                 return;
             } else {
-                let _ = window.drag_window();
+                self.request_window_drag(window);
                 return;
             }
         }

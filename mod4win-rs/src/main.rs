@@ -920,7 +920,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Instrumentennamen und detaillierte Metadaten für das Module-Info- & Instrumenten-Fenster extrahieren
     let (inst_names, inst_infos) = if has_initial_module {
-        mod4win_rs::ui::live_audio::extract_ui_instruments(&loaded_module.state.mi)
+        mod4win_rs::ui::live_audio::extract_ui_instruments_from_module(&loaded_module)
     } else {
         (Vec::new(), Vec::new())
     };

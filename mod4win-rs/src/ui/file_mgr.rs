@@ -934,7 +934,7 @@ impl Mod4WinApp {
             if vx <= 20 || vx >= (FILEMAN_WINDOW_WIDTH as i32 - 20) {
                 self.close_window(WindowKind::FileManager);
             } else {
-                let _ = window.drag_window();
+                self.request_window_drag(window);
             }
             return;
         }
@@ -1193,7 +1193,7 @@ impl Mod4WinApp {
                 self.setup_cfg = self.archive_backup_cfg.clone();
                 self.close_window(WindowKind::ArchiveSetup);
             } else {
-                let _ = window.drag_window();
+                self.request_window_drag(window);
             }
             return;
         }

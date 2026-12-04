@@ -174,7 +174,7 @@ pub fn effect_name_by_id(eff_id: u8) -> &'static str {
         21 => "SetFinetune",
         22 => "PatternLoop",
         23 => "Trem-Wave",
-        24 => "Set Panning",
+        24 => "Set Pan E8x",
         25 => "Retrig. Note",
         26 => "Fine Vol. Up",
         27 => "Fine Vol. Dn.",
@@ -420,6 +420,6 @@ impl Mod4WinApp {
             return;
         }
 
-        let _ = window.drag_window();
+        self.request_window_drag(window);
     }
 }

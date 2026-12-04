@@ -615,7 +615,7 @@ impl Mod4WinApp {
             if vx <= 20 || vx >= (INFO_WINDOW_WIDTH as i32 - 20) {
                 self.close_window(WindowKind::ModuleInfo);
             } else {
-                let _ = window.drag_window();
+                self.request_window_drag(window);
             }
             return;
         }
@@ -664,7 +664,7 @@ impl Mod4WinApp {
             if vx <= 20 || vx >= (INST_WINDOW_WIDTH as i32 - 20) {
                 self.close_window(WindowKind::InstrumentInfo);
             } else {
-                let _ = window.drag_window();
+                self.request_window_drag(window);
             }
             return;
         }
@@ -797,6 +797,6 @@ impl Mod4WinApp {
             return;
         }
 
-        let _ = window.drag_window();
+        self.request_window_drag(window);
     }
 }
